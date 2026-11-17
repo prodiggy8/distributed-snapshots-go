@@ -36,6 +36,11 @@ type Node struct {
 
 	inbox chan *Message
 
+	// Everything Close must release: the listener plus every connection (outgoing and incoming).
+	connMu sync.Mutex
+	ln     net.Listener
+	conns  []net.Conn
+
 	// The three fields below are used only by the goroutine that calls Recv/Poll, so they need no lock.
 	recvSeq map[NodeID]uint64 // Number of app messages on peer -> me delivered to the app (recorded at save time).
 	pending *Message          // App message found by Poll, kept for the next Recv.
@@ -73,8 +78,10 @@ func NewNode(id NodeID, addr string, peers map[NodeID]string, app App, cfg Confi
 		}
 		conn, err := dialWithRetry(peerAddr, 10*time.Second)
 		if err != nil {
+			n.Close() // Release the listener and the connections opened so far.
 			return nil, fmt.Errorf("connect to %s: %v", peerID, err)
 		}
+		n.trackConn(conn)
 		n.encoders[peerID] = gob.NewEncoder(conn)
 	}
 	return n, nil
@@ -101,6 +108,9 @@ func (n *Node) listen() error {
 	if err != nil {
 		return err
 	}
+	n.connMu.Lock()
+	n.ln = ln
+	n.connMu.Unlock()
 	go n.acceptLoop(ln)
 	return nil
 }
@@ -111,8 +121,32 @@ func (n *Node) acceptLoop(ln net.Listener) {
 		if err != nil {
 			return
 		}
+		n.trackConn(conn)
 		go n.readLoop(conn)
 	}
+}
+
+// trackConn remembers a connection so Close can release it.
+func (n *Node) trackConn(c net.Conn) {
+	n.connMu.Lock()
+	n.conns = append(n.conns, c)
+	n.connMu.Unlock()
+}
+
+// Close releases the node's port and all of its connections. Call it when the node is done
+// (tests and benchmarks use it so the next run can bind the same port).
+// Goroutines blocked in Recv are not woken up; they are simply left behind.
+func (n *Node) Close() {
+	n.connMu.Lock()
+	defer n.connMu.Unlock()
+	if n.ln != nil {
+		n.ln.Close()
+		n.ln = nil
+	}
+	for _, c := range n.conns {
+		c.Close()
+	}
+	n.conns = nil
 }
 
 func (n *Node) readLoop(conn net.Conn) {
