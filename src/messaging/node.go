@@ -41,10 +41,11 @@ type Node struct {
 	ln     net.Listener
 	conns  []net.Conn
 
-	// The three fields below are used only by the goroutine that calls Recv/Poll, so they need no lock.
-	recvSeq map[NodeID]uint64 // Number of app messages on peer -> me delivered to the app (recorded at save time).
-	pending *Message          // App message found by Poll, kept for the next Recv.
-	snap    *snapshotState    // Snapshot in progress; nil means none.
+	// The fields below are used only by the app goroutine (the one that calls Send/Recv/Poll), so they need no lock.
+	recvSeq    map[NodeID]uint64 // Number of app messages on peer -> me delivered to the app (recorded at save time).
+	pending    *Message          // App message found by Poll, kept for the next Recv.
+	snap       *snapshotState    // Snapshot in progress; nil means none.
+	lastSnapID uint64            // Highest snapshot ID this node has started; older markers are ignored.
 }
 
 // NewNode starts a node: listen first, then connect to every other node.
@@ -163,7 +164,13 @@ func (n *Node) readLoop(conn net.Conn) {
 
 // ---------- Send: steps 1, 2, 3 ----------
 
+// Send is for the application: it sends one app message.
+// It first handles any control messages that have already arrived (Poll), so a send-only
+// node like S still starts snapshots and forwards markers. A snapshot taken here records
+// this message as not yet sent.
+// Call Send only from the app goroutine (the same one that calls Recv).
 func (n *Node) Send(to NodeID, payload []byte) error {
+	n.Poll()
 	return n.SendMessage(NewAppMessage(n.id, to, payload))
 }
 
@@ -202,7 +209,7 @@ func (n *Node) Recv() (NodeID, []byte, error) {
 }
 
 // Poll does not block: it handles control messages that have already arrived and returns.
-// For send-only nodes like S: call it after every send, or the node never handles control messages.
+// Send calls it automatically. Call it yourself only if the app goes a long time without calling Send or Recv.
 func (n *Node) Poll() {
 	for n.pending == nil {
 		select {
