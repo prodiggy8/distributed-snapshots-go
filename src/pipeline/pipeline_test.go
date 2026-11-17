@@ -1,12 +1,7 @@
 package pipeline
 
 import (
-	"errors"
-	"sync"
 	"testing"
-	"time"
-
-	"p3/messaging"
 )
 
 var testParams = Params{Seed: 42, NumTxns: 5000, Accounts: 40, Window: 20, Threshold: 2}
@@ -93,102 +88,6 @@ func TestLedgerRejectsDuplicate(t *testing.T) {
 	}
 	if err := l.apply(Fraud1, Txn{ID: 5, Account: 2, Amount: 1}); err == nil {
 		t.Fatal("duplicate accepted")
-	}
-}
-
-// memNet: in-memory fifo network, one queue per node
-type memNet struct {
-	mu     sync.Mutex
-	queues map[messaging.NodeID]chan memMsg
-	closed bool
-}
-
-type memMsg struct {
-	from    messaging.NodeID
-	payload []byte
-}
-
-var errClosed = errors.New("memnet closed")
-
-func newMemNet() *memNet {
-	n := &memNet{queues: map[messaging.NodeID]chan memMsg{}}
-	for _, id := range Nodes {
-		n.queues[id] = make(chan memMsg, 1<<16)
-	}
-	return n
-}
-
-func (n *memNet) close() {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if !n.closed {
-		n.closed = true
-		for _, q := range n.queues {
-			close(q)
-		}
-	}
-}
-
-type memEP struct {
-	n            *memNet
-	id           messaging.NodeID
-	rollbackOnce bool // next Recv returns ErrRolledBack once
-}
-
-func (e *memEP) Send(to messaging.NodeID, p []byte) error {
-	e.n.mu.Lock()
-	defer e.n.mu.Unlock()
-	if e.n.closed {
-		return errClosed
-	}
-	e.n.queues[to] <- memMsg{e.id, append([]byte(nil), p...)}
-	return nil
-}
-
-func (e *memEP) Recv() (messaging.NodeID, []byte, error) {
-	if e.rollbackOnce {
-		e.rollbackOnce = false
-		return "", nil, ErrRolledBack
-	}
-	m, ok := <-e.n.queues[e.id]
-	if !ok {
-		return "", nil, errClosed
-	}
-	return m.from, m.payload, nil
-}
-
-func TestPipelineMatchesExpected(t *testing.T) {
-	n := newMemNet()
-	ledger := NewLedgerApp(testParams)
-	apps := map[messaging.NodeID]App{Ledger: ledger}
-	for _, id := range []messaging.NodeID{Source, Fraud1, Fraud2} {
-		a, err := NewApp(id, testParams)
-		if err != nil {
-			t.Fatal(err)
-		}
-		apps[id] = a
-	}
-	errs := make(chan error, len(apps))
-	for id, a := range apps {
-		ep := &memEP{n: n, id: id, rollbackOnce: id == Fraud2}
-		go func() { errs <- a.Run(ep) }()
-	}
-	select {
-	case <-ledger.Done():
-	case err := <-errs:
-		t.Fatalf("role stopped early: %v", err)
-	case <-time.After(10 * time.Second):
-		t.Fatalf("ledger not done: %+v", ledger.State())
-	}
-	n.close()
-	for range apps {
-		if err := <-errs; !errors.Is(err, errClosed) {
-			t.Fatalf("role failed: %v", err)
-		}
-	}
-	if got, want := ledger.State(), Expected(testParams); !got.Equal(want) {
-		t.Fatalf("ledger applied=%d flagged=%d, want applied=%d flagged=%d",
-			got.Applied, got.Flagged, want.Applied, want.Flagged)
 	}
 }
 

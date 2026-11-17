@@ -35,8 +35,8 @@ type Config struct {
 
 	AutoRollback bool // off until nodes handle rollback
 
-	OnEvent func(Event) // called without locks held
-	Logf    func(format string, args ...any)
+	OnEvent func(Event)                      `json:"-"` // called without locks held
+	Logf    func(format string, args ...any) `json:"-"`
 }
 
 type EventKind int

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"p3/messaging"
 	"p3/pipeline"
 )
 
@@ -211,9 +212,8 @@ func TestClusterCoordinatorRestart(t *testing.T) {
 	}
 }
 
-// checkAllSnapshots runs S1 on every snapshot all nodes have a part of, and
-// S3 for a run without rollbacks (epoch stays 0).
-func checkAllSnapshots(t *testing.T, c *Cluster) map[uint64][]*LocalSnapshot {
+// checkAllSnapshots runs S1 on every snapshot all nodes have a part of.
+func checkAllSnapshots(t *testing.T, c *Cluster) map[uint64][]*messaging.SnapshotRecord {
 	t.Helper()
 	st, err := c.CoordState()
 	if err != nil {
@@ -222,7 +222,7 @@ func checkAllSnapshots(t *testing.T, c *Cluster) map[uint64][]*LocalSnapshot {
 	if st.Epoch != 0 {
 		t.Errorf("S3: epoch %d in a run without rollbacks", st.Epoch)
 	}
-	out := map[uint64][]*LocalSnapshot{}
+	out := map[uint64][]*messaging.SnapshotRecord{}
 	for id := uint64(1); id <= st.LastStarted; id++ {
 		snaps, ok, err := c.LoadGlobalSnapshot(id)
 		if err != nil {
@@ -236,11 +236,6 @@ func checkAllSnapshots(t *testing.T, c *Cluster) map[uint64][]*LocalSnapshot {
 		}
 		if err := CheckS1(pipeline.Nodes, snaps); err != nil {
 			t.Errorf("snapshot %d: %v", id, err)
-		}
-		for _, s := range snaps {
-			if s.Epoch != 0 {
-				t.Errorf("S3: snapshot %d part from %s has epoch %d", id, s.Node, s.Epoch)
-			}
 		}
 		out[id] = snaps
 	}

@@ -77,7 +77,7 @@ func NewCluster(cfg ClusterConfig) (*Cluster, error) {
 	}
 
 	coordDir := c.Dir(pipeline.CoordID)
-	cc := coordinator.FileConfig{
+	cc := coordinator.Config{
 		ID:                pipeline.CoordID,
 		ListenAddr:        c.addrs[pipeline.CoordID],
 		Nodes:             map[messaging.NodeID]string{},
@@ -139,10 +139,8 @@ func (c *Cluster) Proc(id messaging.NodeID) *Proc { return c.procs[id] }
 
 func (c *Cluster) Proxy(from, to messaging.NodeID) *Proxy { return c.proxies[channel{from, to}] }
 
-// SetDelay covers both from dialing to and to dialing from.
 func (c *Cluster) SetDelay(from, to messaging.NodeID, d time.Duration) {
 	c.Proxy(from, to).SetDelay(d)
-	c.Proxy(to, from).SetReverseDelay(d)
 }
 
 func (c *Cluster) Start() error {
@@ -241,9 +239,9 @@ func (c *Cluster) WaitCoordEvent(prefix string, since time.Time, timeout time.Du
 }
 
 // LoadGlobalSnapshot: ok is false if some node has no part (e.g. abandoned).
-func (c *Cluster) LoadGlobalSnapshot(id uint64) (snaps []*LocalSnapshot, ok bool, err error) {
+func (c *Cluster) LoadGlobalSnapshot(id uint64) (snaps []*messaging.SnapshotRecord, ok bool, err error) {
 	for _, n := range pipeline.Nodes {
-		s, err := LoadSnapshot(c.Dir(n), n, id)
+		s, err := messaging.LoadSnapshot(c.Dir(n), id, n)
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, false, nil
 		}

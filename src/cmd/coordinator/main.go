@@ -25,11 +25,10 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	var fc coordinator.FileConfig
-	if err := json.Unmarshal(b, &fc); err != nil {
+	var cfg coordinator.Config
+	if err := json.Unmarshal(b, &cfg); err != nil {
 		log.Fatalf("coordinator: parse %s: %v", *path, err)
 	}
-	cfg := fc.Config()
 	cfg.OnEvent = func(e coordinator.Event) {
 		fmt.Printf("EVENT %s %s\n", e.Time.Format(time.RFC3339Nano), e)
 	}

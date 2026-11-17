@@ -8,16 +8,14 @@ import (
 	"time"
 )
 
-// Proxy forwards raw tcp bytes to target with a delay per direction. bytes
-// leave in arrival order, so delays never reorder a stream.
-// forward = dialer -> target, reverse = target -> dialer.
+// Proxy forwards raw tcp bytes to target, delaying dialer -> target traffic.
+// bytes leave in arrival order, so delays never reorder a stream.
 type Proxy struct {
 	target string
 	ln     net.Listener
 
 	mu       sync.Mutex
-	fwdDelay time.Duration
-	revDelay time.Duration
+	delay    time.Duration
 	dialWait time.Duration
 	blocked  bool
 	paused   bool
@@ -56,13 +54,7 @@ func (p *Proxy) Addr() string { return p.ln.Addr().String() }
 
 func (p *Proxy) SetDelay(d time.Duration) {
 	p.mu.Lock()
-	p.fwdDelay = d
-	p.mu.Unlock()
-}
-
-func (p *Proxy) SetReverseDelay(d time.Duration) {
-	p.mu.Lock()
-	p.revDelay = d
+	p.delay = d
 	p.mu.Unlock()
 }
 
@@ -202,12 +194,12 @@ func (p *Proxy) pump(l *link, src, dst net.Conn, forward bool) {
 		for {
 			n, err := src.Read(buf)
 			if n > 0 {
-				p.mu.Lock()
-				d := p.revDelay
+				var d time.Duration
 				if forward {
-					d = p.fwdDelay
+					p.mu.Lock()
+					d = p.delay
+					p.mu.Unlock()
 				}
-				p.mu.Unlock()
 				q <- chunk{data: append([]byte(nil), buf[:n]...), due: time.Now().Add(d)}
 			}
 			if err != nil {

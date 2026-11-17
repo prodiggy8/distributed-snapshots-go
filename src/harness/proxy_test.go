@@ -70,16 +70,14 @@ func TestProxyForwards(t *testing.T) {
 	roundTrip(t, c, "hello")
 }
 
-func TestProxyDelayBothDirections(t *testing.T) {
+func TestProxyDelay(t *testing.T) {
 	p := newTestProxy(t, echoServer(t))
 	p.SetDelay(100 * time.Millisecond)
-	p.SetReverseDelay(50 * time.Millisecond)
 	c := dial(t, p.Addr())
-	if took := roundTrip(t, c, "x"); took < 150*time.Millisecond {
-		t.Fatalf("round trip took %v, want >= 150ms", took)
+	if took := roundTrip(t, c, "x"); took < 100*time.Millisecond {
+		t.Fatalf("round trip took %v, want >= 100ms", took)
 	}
 	p.SetDelay(0)
-	p.SetReverseDelay(0)
 	if took := roundTrip(t, c, "y"); took > 100*time.Millisecond {
 		t.Fatalf("round trip after clearing delay took %v", took)
 	}
