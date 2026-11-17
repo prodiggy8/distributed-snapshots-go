@@ -19,21 +19,34 @@ type fakeNode struct {
 
 	stopHB chan struct{}
 	hbWG   sync.WaitGroup
+
+	mu       sync.Mutex
+	accepted []net.Conn
 }
 
 func newFakeNode(t *testing.T, id messaging.NodeID) *fakeNode {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	n := &fakeNode{t: t, id: id, in: make(chan *messaging.Message, 100)}
+	n.listen("127.0.0.1:0")
+	t.Cleanup(func() { n.stopHeartbeats(); n.ln.Close() })
+	return n
+}
+
+func (n *fakeNode) listen(addr string) {
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		t.Fatal(err)
+		n.t.Fatal(err)
 	}
-	n := &fakeNode{t: t, id: id, ln: ln, in: make(chan *messaging.Message, 100)}
+	n.ln = ln
 	go func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
+			n.mu.Lock()
+			n.accepted = append(n.accepted, c)
+			n.mu.Unlock()
 			go func(conn *wire.Conn) {
 				defer conn.Close()
 				for {
@@ -46,8 +59,19 @@ func newFakeNode(t *testing.T, id messaging.NodeID) *fakeNode {
 			}(wire.New(c))
 		}
 	}()
-	t.Cleanup(func() { n.stopHeartbeats(); ln.Close() })
-	return n
+}
+
+// restart drops every connection and listens again on the same address.
+func (n *fakeNode) restart() {
+	addr := n.ln.Addr().String()
+	n.ln.Close()
+	n.mu.Lock()
+	for _, c := range n.accepted {
+		c.Close()
+	}
+	n.accepted = nil
+	n.mu.Unlock()
+	n.listen(addr)
 }
 
 func (n *fakeNode) connect(coordAddr string) {
@@ -379,6 +403,28 @@ func TestRestartKeepsState(t *testing.T) {
 	next, err := cl2.coord.TakeSnapshot()
 	if err != nil || next <= started {
 		t.Fatalf("snapshot id after restart = %d (err %v), want > %d", next, err, started)
+	}
+}
+
+// the first SnapshotStart after the initiator restarts must not be lost
+func TestSendAfterNodeRestart(t *testing.T) {
+	cl := setup(t, t.TempDir(), nil)
+	s := cl.nodes["S"]
+	id, _ := cl.coord.TakeSnapshot()
+	s.expect(messaging.MsgSnapshotStart, time.Second)
+	for _, n := range cl.nodes {
+		n.done(id, 0)
+	}
+	cl.ev.wait(t, EventSnapshotComplete, time.Second)
+
+	s.restart()
+	time.Sleep(50 * time.Millisecond) // let the coordinator see the old conn close
+	id2, err := cl.coord.TakeSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := s.expect(messaging.MsgSnapshotStart, time.Second); m.SnapshotID != id2 {
+		t.Fatalf("got start for %d, want %d", m.SnapshotID, id2)
 	}
 }
 

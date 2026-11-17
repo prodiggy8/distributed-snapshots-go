@@ -470,7 +470,7 @@ const (
 	writeTimeout = 2 * time.Second
 )
 
-// send redials after a failure since the node may have restarted.
+// send retries once on a fresh conn if the cached one fails (node restarted).
 func (c *Coordinator) send(to messaging.NodeID, m *messaging.Message) error {
 	addr, ok := c.cfg.Nodes[to]
 	if !ok {
@@ -483,23 +483,29 @@ func (c *Coordinator) send(to messaging.NodeID, m *messaging.Message) error {
 		return ErrClosed
 	default:
 	}
-	conn := c.conns[to]
-	if conn == nil {
-		var err error
-		if conn, err = wire.Dial(addr, dialTimeout); err != nil {
-			return err
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		conn := c.conns[to]
+		fresh := conn == nil
+		if fresh {
+			if conn, err = wire.Dial(addr, dialTimeout); err != nil {
+				return err
+			}
+			if !c.startReader(conn) {
+				return ErrClosed
+			}
+			c.conns[to] = conn
 		}
-		if !c.startReader(conn) {
-			return ErrClosed
+		if err = conn.Send(m, writeTimeout); err == nil {
+			return nil
 		}
-		c.conns[to] = conn
-	}
-	if err := conn.Send(m, writeTimeout); err != nil {
 		conn.Close()
 		delete(c.conns, to)
-		return err
+		if fresh {
+			break
+		}
 	}
-	return nil
+	return err
 }
 
 func (c *Coordinator) emit(e Event) {
