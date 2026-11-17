@@ -12,10 +12,11 @@ import (
 type SnapshotRecord struct {
 	SnapshotID   uint64
 	Node         NodeID
+	Epoch        uint64                // Epoch at save time (always 0 until rollback exists).
 	State        []byte                // Result of GetState at save time.
 	ChannelState map[NodeID][]*Message // Recorded messages for each incoming channel, keyed by sender.
-	SentCount    map[NodeID]uint64     // At save time, app messages sent on me -> peer.
-	RecvCount    map[NodeID]uint64     // At save time, app messages received on peer -> me.
+	Sent         map[NodeID]uint64     // At save time, app messages sent on me -> peer (= last Seq sent).
+	Received     map[NodeID]uint64     // At save time, app messages received on peer -> me (= last Seq received).
 }
 
 // snapshotState is a snapshot in progress; it lives only in memory.
@@ -32,15 +33,27 @@ func (n *Node) handleControl(m *Message) {
 		return
 	}
 	switch m.Type {
-	case MsgSnapshotStart:
-		if n.snap == nil {
-			n.saveAndSendMarkers(m.SnapshotID, "") // R1
+	case MsgSnapshotStart, MsgMarker:
+		var from NodeID // Empty for a start message: R1 records every incoming channel.
+		if m.Type == MsgMarker {
+			from = m.From
 		}
-	case MsgMarker:
-		if n.snap == nil {
-			n.saveAndSendMarkers(m.SnapshotID, m.From) // R2
-		} else {
-			n.markerArrived(m.From) // R4
+		switch {
+		case n.snap != nil && m.SnapshotID == n.snap.rec.SnapshotID:
+			if m.Type == MsgMarker {
+				n.markerArrived(m.From) // R4
+			}
+		case m.SnapshotID > n.lastSnapID:
+			// A newer snapshot. If an older one is still in progress, the coordinator has
+			// given up on it (timeout), so drop it without writing it to disk.
+			if n.snap != nil {
+				log.Printf("%s: dropping snapshot %d, snapshot %d started", n.id, n.snap.rec.SnapshotID, m.SnapshotID)
+				n.snap = nil
+			}
+			n.saveAndSendMarkers(m.SnapshotID, from) // R1 or R2
+		default:
+			// An older snapshot that is finished or was dropped: a late or duplicate message.
+			log.Printf("%s: ignoring %v (snapshot %d already handled)", n.id, m, m.SnapshotID)
 		}
 	default:
 		log.Printf("%s: control message not handled yet: %v", n.id, m)
@@ -49,13 +62,16 @@ func (n *Node) handleControl(m *Message) {
 
 // saveAndSendMarkers is what R1 and R2 have in common.
 func (n *Node) saveAndSendMarkers(id uint64, from NodeID) {
+	n.lastSnapID = id
+	sent, epoch := n.sendState()
 	rec := &SnapshotRecord{
 		SnapshotID:   id,
 		Node:         n.id,
+		Epoch:        epoch,
 		State:        n.app.GetState(),
 		ChannelState: make(map[NodeID][]*Message),
-		SentCount:    n.copySendSeq(),
-		RecvCount:    copyMap(n.recvSeq),
+		Sent:         sent,
+		Received:     copyMap(n.recvSeq),
 	}
 	s := &snapshotState{rec: rec, recording: make(map[NodeID]bool)}
 
@@ -156,10 +172,11 @@ func LoadSnapshot(dir string, id uint64, node NodeID) (*SnapshotRecord, error) {
 	return rec, nil
 }
 
-func (n *Node) copySendSeq() map[NodeID]uint64 {
+// sendState returns a copy of the send counts and the current epoch, read together under the lock.
+func (n *Node) sendState() (map[NodeID]uint64, uint64) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return copyMap(n.sendSeq)
+	return copyMap(n.sendSeq), n.epoch
 }
 
 func copyMap(m map[NodeID]uint64) map[NodeID]uint64 {
