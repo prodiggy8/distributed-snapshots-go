@@ -20,11 +20,19 @@ type LocalSnapshot struct {
 	ChannelState map[messaging.NodeID][]*messaging.Message
 }
 
-var ErrSnapshotFormatUnknown = errors.New("harness: snapshot on-disk format not integrated yet")
-
-// todo: use the snapshot module's loader once it's merged
+// LoadSnapshot reads node's snapshot file. epoch isn't recorded yet, so it's 0.
 func LoadSnapshot(nodeDir string, node messaging.NodeID, id uint64) (*LocalSnapshot, error) {
-	return nil, ErrSnapshotFormatUnknown
+	rec, err := messaging.LoadSnapshot(nodeDir, id, node)
+	if err != nil {
+		return nil, err
+	}
+	return &LocalSnapshot{
+		Node:         rec.Node,
+		SnapshotID:   rec.SnapshotID,
+		Sent:         rec.SentCount,
+		Received:     rec.RecvCount,
+		ChannelState: rec.ChannelState,
+	}, nil
 }
 
 // CheckS1: for every channel i->j, each message i sent before its snapshot

@@ -29,6 +29,10 @@ type Endpoint interface {
 	Recv() (from messaging.NodeID, payload []byte, err error)
 }
 
+// Poller is optional; the source polls after each send so a send-only node
+// still handles snapshot messages.
+type Poller interface{ Poll() }
+
 // ErrRolledBack: Recv returns it after the state was replaced; roles just continue.
 var ErrRolledBack = errors.New("pipeline: rolled back")
 

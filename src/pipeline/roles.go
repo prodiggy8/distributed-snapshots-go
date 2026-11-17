@@ -87,14 +87,14 @@ func (s *SourceApp) Next() uint64 {
 	return s.next
 }
 
-// next is bumped only after Send returns, so a snapshot taken at the start
-// of Send records the txn as not yet sent.
+// next is bumped before Poll, so a snapshot taken there counts the txn as sent.
 func (s *SourceApp) Run(ep Endpoint) error {
 	var tick *time.Ticker
 	if s.Rate > 0 {
 		tick = time.NewTicker(time.Duration(float64(time.Second) / s.Rate))
 		defer tick.Stop()
 	}
+	poller, _ := ep.(Poller)
 	for {
 		i := s.Next()
 		if i >= s.p.NumTxns {
@@ -117,6 +117,9 @@ func (s *SourceApp) Run(ep Endpoint) error {
 		s.mu.Lock()
 		s.next = i + 1
 		s.mu.Unlock()
+		if poller != nil {
+			poller.Poll()
+		}
 	}
 }
 
