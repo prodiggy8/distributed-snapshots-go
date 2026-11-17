@@ -16,14 +16,14 @@ func TestInOrderDelivery(t *testing.T) {
 	// A would retry connecting to B for 10 seconds and then fail.
 	bReady := make(chan *Node)
 	go func() {
-		b, err := NewNode("B", addrs["B"], addrs)
+		b, err := NewNode("B", addrs["B"], addrs, nil, Config{})
 		if err != nil {
 			t.Errorf("start B: %v", err)
 		}
 		bReady <- b
 	}()
 
-	a, err := NewNode("A", addrs["A"], addrs)
+	a, err := NewNode("A", addrs["A"], addrs, nil, Config{})
 	if err != nil {
 		t.Fatalf("start A: %v", err)
 	}
