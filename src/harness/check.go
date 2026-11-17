@@ -11,8 +11,8 @@ import (
 // was received by j before j's snapshot or is in j's channel state, never
 // both. with fifo channels:
 //
-//	RecvCount_j[i] <= SentCount_i[j]
-//	ChannelState_j[i] == seqs RecvCount_j[i]+1 .. SentCount_i[j], in order
+//	Received_j[i] <= Sent_i[j]
+//	ChannelState_j[i] == seqs Received_j[i]+1 .. Sent_i[j], in order
 func CheckS1(nodes []messaging.NodeID, snaps []*messaging.SnapshotRecord) error {
 	by := map[messaging.NodeID]*messaging.SnapshotRecord{}
 	for _, s := range snaps {
@@ -60,8 +60,8 @@ func CheckS1(nodes []messaging.NodeID, snaps []*messaging.SnapshotRecord) error 
 }
 
 func checkChannel(i, j messaging.NodeID, si, sj *messaging.SnapshotRecord) error {
-	sent := si.SentCount[j]
-	recv := sj.RecvCount[i]
+	sent := si.Sent[j]
+	recv := sj.Received[i]
 	cs := sj.ChannelState[i]
 	ch := fmt.Sprintf("snapshot %d channel %s->%s", si.SnapshotID, i, j)
 	if recv > sent {

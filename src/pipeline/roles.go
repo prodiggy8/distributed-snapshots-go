@@ -56,7 +56,8 @@ type SourceApp struct {
 func (s *SourceApp) GetState() []byte      { return encodeGob(s.next) }
 func (s *SourceApp) RestoreState(b []byte) { decodeGob(b, &s.next) }
 
-// next is bumped before Poll, so a snapshot taken there counts the txn as sent.
+// Send polls before sending and next is bumped after, so a snapshot taken
+// inside Send counts the txn as not yet sent.
 func (s *SourceApp) Run(node *messaging.Node) error {
 	var tick *time.Ticker
 	if s.Rate > 0 {
@@ -72,7 +73,6 @@ func (s *SourceApp) Run(node *messaging.Node) error {
 			return err
 		}
 		s.next++
-		node.Poll()
 	}
 	// done sending; keep handling snapshot messages
 	for {
@@ -109,8 +109,8 @@ func (c *CheckerApp) check(t Txn) bool {
 	return n > c.p.Threshold
 }
 
-// processing and forwarding happen between two Recvs, so a snapshot
-// (taken inside Recv) never splits them.
+// todo: Send now polls, so a snapshot can land between Recv and Send; t is
+// then received but not forwarded and would be lost on rollback.
 func (c *CheckerApp) Run(node *messaging.Node) error {
 	for {
 		_, payload, err := node.Recv()

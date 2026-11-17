@@ -19,15 +19,15 @@ func app(from, to messaging.NodeID, seq uint64) *messaging.Message {
 func consistent() []*messaging.SnapshotRecord {
 	mk := func(n messaging.NodeID) *messaging.SnapshotRecord {
 		return &messaging.SnapshotRecord{Node: n, SnapshotID: 3,
-			SentCount: map[messaging.NodeID]uint64{}, RecvCount: map[messaging.NodeID]uint64{},
+			Sent: map[messaging.NodeID]uint64{}, Received: map[messaging.NodeID]uint64{},
 			ChannelState: map[messaging.NodeID][]*messaging.Message{}}
 	}
 	s, f1, f2, l := mk("S"), mk("F1"), mk("F2"), mk("L")
-	s.SentCount["F1"], s.SentCount["F2"] = 10, 8
-	f1.RecvCount["S"], f1.SentCount["L"] = 9, 9
+	s.Sent["F1"], s.Sent["F2"] = 10, 8
+	f1.Received["S"], f1.Sent["L"] = 9, 9
 	f1.ChannelState["S"] = []*messaging.Message{app("S", "F1", 10)}
-	f2.RecvCount["S"], f2.SentCount["L"] = 8, 7
-	l.RecvCount["F1"], l.RecvCount["F2"] = 9, 4
+	f2.Received["S"], f2.Sent["L"] = 8, 7
+	l.Received["F1"], l.Received["F2"] = 9, 4
 	l.ChannelState["F2"] = []*messaging.Message{app("F2", "L", 5), app("F2", "L", 6), app("F2", "L", 7)}
 	return []*messaging.SnapshotRecord{s, f1, f2, l}
 }
@@ -52,10 +52,10 @@ func TestCheckS1RejectsInconsistentSnapshots(t *testing.T) {
 			func(s []*messaging.SnapshotRecord) { s[3].ChannelState["F2"] = s[3].ChannelState["F2"][:2] },
 			"channel state has 2"},
 		{"message counted twice: received and in channel state",
-			func(s []*messaging.SnapshotRecord) { s[3].RecvCount["F2"] = 5 },
+			func(s []*messaging.SnapshotRecord) { s[3].Received["F2"] = 5 },
 			"channel state has 3"},
 		{"received before it was sent (orphan)",
-			func(s []*messaging.SnapshotRecord) { s[3].RecvCount["F1"] = 10 },
+			func(s []*messaging.SnapshotRecord) { s[3].Received["F1"] = 10 },
 			"was not sent before the snapshot"},
 		{"wrong message in channel state",
 			func(s []*messaging.SnapshotRecord) { s[3].ChannelState["F2"][1] = app("F2", "L", 9) },
