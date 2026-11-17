@@ -3,7 +3,6 @@ package pipeline
 import (
 	"bytes"
 	"encoding/gob"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -11,11 +10,12 @@ import (
 	"p3/messaging"
 )
 
+// GetState/RestoreState run inside node.Recv/Poll on the app's goroutine, so
+// only state read from elsewhere (the ledger's) needs a lock.
 type App interface {
 	GetState() []byte
 	RestoreState(state []byte)
-	// runs until the endpoint fails with something other than ErrRolledBack
-	Run(ep Endpoint) error
+	Run(node *messaging.Node) error
 }
 
 func NewApp(id messaging.NodeID, p Params) (App, error) {
@@ -47,78 +47,37 @@ func decodeGob(b []byte, v any) {
 	}
 }
 
-func recv(ep Endpoint) (messaging.NodeID, []byte, error) {
-	for {
-		from, payload, err := ep.Recv()
-		if errors.Is(err, ErrRolledBack) {
-			continue
-		}
-		return from, payload, err
-	}
-}
-
 type SourceApp struct {
 	p    Params
 	Rate float64 // txns/sec, 0 = unlimited
-
-	mu   sync.Mutex
 	next uint64
 }
 
-type sourceState struct{ Next uint64 }
-
-func (s *SourceApp) GetState() []byte {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return encodeGob(sourceState{s.next})
-}
-
-func (s *SourceApp) RestoreState(b []byte) {
-	var st sourceState
-	decodeGob(b, &st)
-	s.mu.Lock()
-	s.next = st.Next
-	s.mu.Unlock()
-}
-
-func (s *SourceApp) Next() uint64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.next
-}
+func (s *SourceApp) GetState() []byte      { return encodeGob(s.next) }
+func (s *SourceApp) RestoreState(b []byte) { decodeGob(b, &s.next) }
 
 // next is bumped before Poll, so a snapshot taken there counts the txn as sent.
-func (s *SourceApp) Run(ep Endpoint) error {
+func (s *SourceApp) Run(node *messaging.Node) error {
 	var tick *time.Ticker
 	if s.Rate > 0 {
 		tick = time.NewTicker(time.Duration(float64(time.Second) / s.Rate))
 		defer tick.Stop()
 	}
-	poller, _ := ep.(Poller)
-	for {
-		i := s.Next()
-		if i >= s.p.NumTxns {
-			// done sending; keep the library serviced (markers, rollback)
-			if _, _, err := recv(ep); err != nil {
-				return err
-			}
-			continue
-		}
+	for s.next < s.p.NumTxns {
 		if tick != nil {
 			<-tick.C
 		}
-		t := GenTxn(s.p, i)
-		if err := ep.Send(CheckerFor(t.Account), EncodeTxn(t)); err != nil {
-			if errors.Is(err, ErrRolledBack) {
-				continue
-			}
+		t := GenTxn(s.p, s.next)
+		if err := node.Send(CheckerFor(t.Account), EncodeTxn(t)); err != nil {
 			return err
 		}
-		s.mu.Lock()
-		s.next = i + 1
-		s.mu.Unlock()
-		if poller != nil {
-			poller.Poll()
+		s.next++
+		node.Poll()
+	}
+	// done sending; keep handling snapshot messages
+	for {
+		if _, _, err := node.Recv(); err != nil {
+			return err
 		}
 	}
 }
@@ -126,66 +85,35 @@ func (s *SourceApp) Run(ep Endpoint) error {
 // CheckerApp flags an account seen more than Threshold times in the last
 // Window txns and forwards every txn to the ledger.
 type CheckerApp struct {
-	p Params
-
-	mu sync.Mutex
-	st CheckerState
+	p      Params
+	window []uint32 // oldest first
 }
 
-type CheckerState struct {
-	Window  []uint32 // oldest first
-	Seen    uint64
-	Flagged uint64
-}
-
-func (c *CheckerApp) GetState() []byte {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return encodeGob(c.st)
-}
-
+func (c *CheckerApp) GetState() []byte { return encodeGob(c.window) }
 func (c *CheckerApp) RestoreState(b []byte) {
-	var st CheckerState
-	decodeGob(b, &st)
-	c.mu.Lock()
-	c.st = st
-	c.mu.Unlock()
-}
-
-func (c *CheckerApp) State() CheckerState {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	st := c.st
-	st.Window = append([]uint32(nil), c.st.Window...)
-	return st
+	c.window = nil
+	decodeGob(b, &c.window)
 }
 
 func (c *CheckerApp) check(t Txn) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.st.Window = append(c.st.Window, t.Account)
-	if len(c.st.Window) > c.p.Window {
-		c.st.Window = c.st.Window[len(c.st.Window)-c.p.Window:]
+	c.window = append(c.window, t.Account)
+	if len(c.window) > c.p.Window {
+		c.window = c.window[len(c.window)-c.p.Window:]
 	}
 	n := 0
-	for _, a := range c.st.Window {
+	for _, a := range c.window {
 		if a == t.Account {
 			n++
 		}
 	}
-	c.st.Seen++
-	flagged := n > c.p.Threshold
-	if flagged {
-		c.st.Flagged++
-	}
-	return flagged
+	return n > c.p.Threshold
 }
 
 // processing and forwarding happen between two Recvs, so a snapshot
 // (taken inside Recv) never splits them.
-func (c *CheckerApp) Run(ep Endpoint) error {
+func (c *CheckerApp) Run(node *messaging.Node) error {
 	for {
-		_, payload, err := recv(ep)
+		_, payload, err := node.Recv()
 		if err != nil {
 			return err
 		}
@@ -194,7 +122,7 @@ func (c *CheckerApp) Run(ep Endpoint) error {
 			return err
 		}
 		t.Flagged = c.check(t)
-		if err := ep.Send(Ledger, EncodeTxn(t)); err != nil && !errors.Is(err, ErrRolledBack) {
+		if err := node.Send(Ledger, EncodeTxn(t)); err != nil {
 			return err
 		}
 	}
@@ -204,9 +132,8 @@ type LedgerState struct {
 	Balances map[uint32]int64
 	Applied  uint64
 	Flagged  uint64
-	// last txn id per checker; ids must increase per channel (catches dups)
-	LastID map[messaging.NodeID]uint64
-	HasID  map[messaging.NodeID]bool
+	// lowest txn id accepted next from each checker (catches dups/reordering)
+	MinNext map[messaging.NodeID]uint64
 }
 
 func (s LedgerState) Done(p Params) bool { return s.Applied+s.Flagged == p.NumTxns }
@@ -236,11 +163,7 @@ func NewLedgerApp(p Params) *LedgerApp {
 }
 
 func emptyLedger() LedgerState {
-	return LedgerState{
-		Balances: map[uint32]int64{},
-		LastID:   map[messaging.NodeID]uint64{},
-		HasID:    map[messaging.NodeID]bool{},
-	}
+	return LedgerState{Balances: map[uint32]int64{}, MinNext: map[messaging.NodeID]uint64{}}
 }
 
 func (l *LedgerApp) GetState() []byte {
@@ -252,16 +175,6 @@ func (l *LedgerApp) GetState() []byte {
 func (l *LedgerApp) RestoreState(b []byte) {
 	st := emptyLedger()
 	decodeGob(b, &st)
-	// gob leaves empty maps nil
-	if st.Balances == nil {
-		st.Balances = map[uint32]int64{}
-	}
-	if st.LastID == nil {
-		st.LastID = map[messaging.NodeID]uint64{}
-	}
-	if st.HasID == nil {
-		st.HasID = map[messaging.NodeID]bool{}
-	}
 	l.mu.Lock()
 	l.st = st
 	l.mu.Unlock()
@@ -270,20 +183,13 @@ func (l *LedgerApp) RestoreState(b []byte) {
 func (l *LedgerApp) State() LedgerState {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return copyLedger(l.st)
-}
-
-func copyLedger(s LedgerState) LedgerState {
 	out := emptyLedger()
-	out.Applied, out.Flagged = s.Applied, s.Flagged
-	for k, v := range s.Balances {
+	out.Applied, out.Flagged = l.st.Applied, l.st.Flagged
+	for k, v := range l.st.Balances {
 		out.Balances[k] = v
 	}
-	for k, v := range s.LastID {
-		out.LastID[k] = v
-	}
-	for k, v := range s.HasID {
-		out.HasID[k] = v
+	for k, v := range l.st.MinNext {
+		out.MinNext[k] = v
 	}
 	return out
 }
@@ -293,12 +199,11 @@ func (l *LedgerApp) Done() <-chan struct{} { return l.done }
 func (l *LedgerApp) apply(from messaging.NodeID, t Txn) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.st.HasID[from] && t.ID <= l.st.LastID[from] {
-		return fmt.Errorf("pipeline: ledger got txn %d from %s after txn %d (duplicate or reordered)",
-			t.ID, from, l.st.LastID[from])
+	if t.ID < l.st.MinNext[from] {
+		return fmt.Errorf("pipeline: ledger got txn %d from %s, expected >= %d (duplicate or reordered)",
+			t.ID, from, l.st.MinNext[from])
 	}
-	l.st.HasID[from] = true
-	l.st.LastID[from] = t.ID
+	l.st.MinNext[from] = t.ID + 1
 	if t.Flagged {
 		l.st.Flagged++
 	} else {
@@ -316,9 +221,9 @@ func (l *LedgerApp) apply(from messaging.NodeID, t Txn) error {
 }
 
 // a duplicate or out-of-order txn is a library bug and stops the ledger.
-func (l *LedgerApp) Run(ep Endpoint) error {
+func (l *LedgerApp) Run(node *messaging.Node) error {
 	for {
-		from, payload, err := recv(ep)
+		from, payload, err := node.Recv()
 		if err != nil {
 			return err
 		}

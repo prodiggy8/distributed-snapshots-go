@@ -27,7 +27,6 @@ type ClusterConfig struct {
 	SnapshotTimeout   time.Duration
 	HeartbeatInterval time.Duration
 	HeartbeatTimeout  time.Duration
-	AutoRollback      bool
 }
 
 type channel struct{ from, to messaging.NodeID }
@@ -36,23 +35,19 @@ type channel struct{ from, to messaging.NodeID }
 // channel a->b goes through its own proxy, which a dials instead of b.
 type Cluster struct {
 	cfg     ClusterConfig
-	addrs   map[messaging.NodeID]string // real listen addresses
 	procs   map[messaging.NodeID]*Proc
 	proxies map[channel]*Proxy
 }
 
 // NewCluster writes configs and starts proxies; Start launches processes.
 func NewCluster(cfg ClusterConfig) (*Cluster, error) {
-	if err := cfg.Params.Validate(); err != nil {
-		return nil, err
-	}
 	c := &Cluster{
 		cfg:     cfg,
-		addrs:   map[messaging.NodeID]string{},
 		procs:   map[messaging.NodeID]*Proc{},
 		proxies: map[channel]*Proxy{},
 	}
 	all := append([]messaging.NodeID{pipeline.CoordID}, pipeline.Nodes...)
+	addrs := map[messaging.NodeID]string{} // real listen addresses
 	for _, id := range all {
 		// keep it bound until all ports are picked, or the os can hand it out twice
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -60,14 +55,14 @@ func NewCluster(cfg ClusterConfig) (*Cluster, error) {
 			return nil, err
 		}
 		defer ln.Close()
-		c.addrs[id] = ln.Addr().String()
+		addrs[id] = ln.Addr().String()
 	}
 	for _, a := range all {
 		for _, b := range all {
 			if a == b {
 				continue
 			}
-			p, err := NewProxy("127.0.0.1:0", c.addrs[b])
+			p, err := NewProxy("127.0.0.1:0", addrs[b])
 			if err != nil {
 				c.Close()
 				return nil, err
@@ -79,7 +74,7 @@ func NewCluster(cfg ClusterConfig) (*Cluster, error) {
 	coordDir := c.Dir(pipeline.CoordID)
 	cc := coordinator.Config{
 		ID:                pipeline.CoordID,
-		ListenAddr:        c.addrs[pipeline.CoordID],
+		ListenAddr:        addrs[pipeline.CoordID],
 		Nodes:             map[messaging.NodeID]string{},
 		Initiator:         pipeline.Source,
 		Dir:               coordDir,
@@ -87,7 +82,6 @@ func NewCluster(cfg ClusterConfig) (*Cluster, error) {
 		SnapshotTimeout:   cfg.SnapshotTimeout,
 		HeartbeatInterval: cfg.HeartbeatInterval,
 		HeartbeatTimeout:  cfg.HeartbeatTimeout,
-		AutoRollback:      cfg.AutoRollback,
 	}
 	for _, n := range pipeline.Nodes {
 		cc.Nodes[n] = c.proxies[channel{pipeline.CoordID, n}].Addr()
@@ -105,7 +99,7 @@ func NewCluster(cfg ClusterConfig) (*Cluster, error) {
 	for _, n := range pipeline.Nodes {
 		nc := pipeline.NodeConfig{
 			ID:                n,
-			ListenAddr:        c.addrs[n],
+			ListenAddr:        addrs[n],
 			Peers:             map[messaging.NodeID]string{},
 			Coord:             pipeline.CoordID,
 			Dir:               c.Dir(n),

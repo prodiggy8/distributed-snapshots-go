@@ -23,7 +23,6 @@ type Proc struct {
 	cmd     *exec.Cmd
 	exited  chan struct{}
 	exitErr error
-	paused  bool
 	starts  int
 }
 
@@ -50,7 +49,7 @@ func (p *Proc) Start() error {
 		return err
 	}
 	exited := make(chan struct{})
-	p.cmd, p.exited, p.exitErr, p.paused = cmd, exited, nil, false
+	p.cmd, p.exited, p.exitErr = cmd, exited, nil
 	go func() {
 		err := cmd.Wait()
 		logf.Close()
@@ -80,12 +79,6 @@ func (p *Proc) Running() bool {
 	return p.runningLocked()
 }
 
-func (p *Proc) Paused() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.paused && p.runningLocked()
-}
-
 func (p *Proc) Starts() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -104,16 +97,7 @@ func (p *Proc) signal(sig syscall.Signal) error {
 	if !p.runningLocked() {
 		return ErrNotRunning
 	}
-	if err := p.cmd.Process.Signal(sig); err != nil {
-		return err
-	}
-	switch sig {
-	case syscall.SIGSTOP:
-		p.paused = true
-	case syscall.SIGCONT:
-		p.paused = false
-	}
-	return nil
+	return p.cmd.Process.Signal(sig)
 }
 
 // Kill waits for exit; works on paused processes too.
@@ -136,13 +120,6 @@ func (p *Proc) Pause() error { return p.signal(syscall.SIGSTOP) }
 
 func (p *Proc) Resume() error { return p.signal(syscall.SIGCONT) }
 
-func (p *Proc) Restart() error {
-	if err := p.Kill(); err != nil && !errors.Is(err, ErrNotRunning) {
-		return err
-	}
-	return p.Start()
-}
-
 // Stop sends SIGTERM, then SIGKILL after grace.
 func (p *Proc) Stop(grace time.Duration) error {
 	p.mu.Lock()
@@ -164,20 +141,5 @@ func (p *Proc) Stop(grace time.Duration) error {
 			return nil
 		}
 		return err
-	}
-}
-
-func (p *Proc) Wait(timeout time.Duration) error {
-	p.mu.Lock()
-	exited := p.exited
-	p.mu.Unlock()
-	if exited == nil {
-		return ErrNotRunning
-	}
-	select {
-	case <-exited:
-		return p.ExitErr()
-	case <-time.After(timeout):
-		return fmt.Errorf("harness: %s still running after %v", p.Name, timeout)
 	}
 }

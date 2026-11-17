@@ -23,19 +23,6 @@ const (
 // Nodes excludes the coordinator.
 var Nodes = []messaging.NodeID{Source, Fraud1, Fraud2, Ledger}
 
-// Endpoint is satisfied by *messaging.Node.
-type Endpoint interface {
-	Send(to messaging.NodeID, payload []byte) error
-	Recv() (from messaging.NodeID, payload []byte, err error)
-}
-
-// Poller is optional; the source polls after each send so a send-only node
-// still handles snapshot messages.
-type Poller interface{ Poll() }
-
-// ErrRolledBack: Recv returns it after the state was replaced; roles just continue.
-var ErrRolledBack = errors.New("pipeline: rolled back")
-
 // Params must be the same on every node.
 type Params struct {
 	Seed      int64

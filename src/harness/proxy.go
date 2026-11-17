@@ -14,14 +14,10 @@ type Proxy struct {
 	target string
 	ln     net.Listener
 
-	mu       sync.Mutex
-	delay    time.Duration
-	dialWait time.Duration
-	blocked  bool
-	paused   bool
-	resumed  *sync.Cond
-	links    map[*link]bool
-	closed   bool
+	mu     sync.Mutex
+	delay  time.Duration
+	links  map[*link]bool
+	closed bool
 
 	wg sync.WaitGroup
 }
@@ -43,8 +39,7 @@ func NewProxy(listenAddr, target string) (*Proxy, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &Proxy{target: target, ln: ln, links: map[*link]bool{}, dialWait: 10 * time.Second}
-	p.resumed = sync.NewCond(&p.mu)
+	p := &Proxy{target: target, ln: ln, links: map[*link]bool{}}
 	p.wg.Add(1)
 	go p.acceptLoop()
 	return p, nil
@@ -58,21 +53,7 @@ func (p *Proxy) SetDelay(d time.Duration) {
 	p.mu.Unlock()
 }
 
-// Pause holds traffic both ways without losing it.
-func (p *Proxy) Pause() {
-	p.mu.Lock()
-	p.paused = true
-	p.mu.Unlock()
-}
-
-func (p *Proxy) Resume() {
-	p.mu.Lock()
-	p.paused = false
-	p.resumed.Broadcast()
-	p.mu.Unlock()
-}
-
-// Cut drops open connections and queued bytes; use Block to refuse new ones.
+// Cut drops open connections and queued bytes, like a broken link.
 func (p *Proxy) Cut() {
 	p.mu.Lock()
 	links := make([]*link, 0, len(p.links))
@@ -85,36 +66,14 @@ func (p *Proxy) Cut() {
 	}
 }
 
-func (p *Proxy) Block() {
-	p.mu.Lock()
-	p.blocked = true
-	p.mu.Unlock()
-}
-
-func (p *Proxy) Unblock() {
-	p.mu.Lock()
-	p.blocked = false
-	p.mu.Unlock()
-}
-
 func (p *Proxy) Close() error {
 	p.mu.Lock()
 	p.closed = true
-	p.paused = false
-	p.resumed.Broadcast()
 	p.mu.Unlock()
 	err := p.ln.Close()
 	p.Cut()
 	p.wg.Wait()
 	return err
-}
-
-// SetDialWait: how long to retry an unreachable target (default 10s). nodes
-// dial once and start in any order, so we wait for late targets.
-func (p *Proxy) SetDialWait(d time.Duration) {
-	p.mu.Lock()
-	p.dialWait = d
-	p.mu.Unlock()
 }
 
 func (p *Proxy) acceptLoop() {
@@ -132,15 +91,10 @@ func (p *Proxy) acceptLoop() {
 	}
 }
 
+// connect retries the target for a while: nodes dial once and start in any
+// order, so the target may not be up yet.
 func (p *Proxy) connect(in net.Conn) {
-	p.mu.Lock()
-	refuse := p.blocked || p.closed
-	deadline := time.Now().Add(p.dialWait)
-	p.mu.Unlock()
-	if refuse {
-		in.Close()
-		return
-	}
+	deadline := time.Now().Add(10 * time.Second)
 	var out net.Conn
 	for {
 		var err error
@@ -220,11 +174,6 @@ func (p *Proxy) pump(l *link, src, dst net.Conn, forward bool) {
 		if wait := time.Until(c.due); wait > 0 {
 			time.Sleep(wait)
 		}
-		p.mu.Lock()
-		for p.paused {
-			p.resumed.Wait()
-		}
-		p.mu.Unlock()
 		if _, err := dst.Write(c.data); err != nil {
 			l.close()
 			return

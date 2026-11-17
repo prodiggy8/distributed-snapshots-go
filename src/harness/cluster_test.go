@@ -261,7 +261,7 @@ func pipelineCluster(t *testing.T, tweak func(*ClusterConfig)) *Cluster {
 // T1: no failures, many snapshots under load (S1, S3)
 func TestT1ManySnapshotsHeavyLoad(t *testing.T) {
 	c := pipelineCluster(t, func(cfg *ClusterConfig) {
-		cfg.Params.NumTxns = 50000
+		cfg.Params.NumTxns = 100000
 		cfg.SnapshotInterval = 50 * time.Millisecond
 	})
 	t.Run("ledger", func(t *testing.T) { checkLedger(t, c) })

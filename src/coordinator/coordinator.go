@@ -33,8 +33,6 @@ type Config struct {
 	HeartbeatInterval time.Duration // also the check period
 	HeartbeatTimeout  time.Duration
 
-	AutoRollback bool // off until nodes handle rollback
-
 	OnEvent func(Event)                      `json:"-"` // called without locks held
 	Logf    func(format string, args ...any) `json:"-"`
 }
@@ -85,12 +83,6 @@ var (
 	ErrNodeDown           = errors.New("coordinator: a node is down")
 	ErrClosed             = errors.New("coordinator: closed")
 )
-
-type NodeStatus struct {
-	ID       messaging.NodeID
-	Alive    bool
-	LastSeen time.Time
-}
 
 type pending struct {
 	id      uint64
@@ -179,17 +171,6 @@ func (c *Coordinator) State() State {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.state
-}
-
-func (c *Coordinator) Status() []NodeStatus {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	out := make([]NodeStatus, 0, len(c.cfg.Nodes))
-	for id := range c.cfg.Nodes {
-		out = append(out, NodeStatus{ID: id, Alive: !c.crashed[id], LastSeen: c.lastSeen[id]})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out
 }
 
 // TakeSnapshot doesn't wait for completion; watch for EventSnapshotComplete.
@@ -301,8 +282,8 @@ func (c *Coordinator) acceptLoop() {
 	}
 }
 
-// startReader also runs on dialed conns in case a node replies on them.
-// returns false and closes conn if we're closed.
+// startReader also runs on dialed conns so a closed conn is noticed and the
+// next send redials. returns false and closes conn if we're closed.
 func (c *Coordinator) startReader(conn *wire.Conn) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -442,15 +423,15 @@ func (c *Coordinator) tick(now time.Time) {
 		}
 		c.emit(e)
 	}
-	if newCrash && c.cfg.AutoRollback {
-		if _, _, err := c.Rollback(); err != nil {
-			c.cfg.Logf("coord: auto rollback: %v", err)
-		}
-	}
 	if takeSnapshot {
-		if _, err := c.TakeSnapshot(); err != nil && !errors.Is(err, ErrSnapshotInProgress) {
-			c.cfg.Logf("coord: periodic snapshot: %v", err)
-		}
+		// off the tick goroutine: a slow send must not delay crash detection (S5)
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			if _, err := c.TakeSnapshot(); err != nil && !errors.Is(err, ErrSnapshotInProgress) {
+				c.cfg.Logf("coord: periodic snapshot: %v", err)
+			}
+		}()
 	}
 }
 
