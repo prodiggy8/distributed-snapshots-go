@@ -28,10 +28,12 @@ func TestInOrderDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start A: %v", err)
 	}
+	defer a.Close()
 	b := <-bReady
 	if b == nil {
 		t.Fatal("B failed to start")
 	}
+	defer b.Close()
 
 	// A sends 1000 messages with payloads "0" to "999".
 	const n = 1000
