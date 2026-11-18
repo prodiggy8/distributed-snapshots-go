@@ -19,6 +19,8 @@ type App interface {
 type Config struct {
 	CoordID     NodeID // Coordinator's name, e.g. "coord". R5 sends "done" to it; markers exclude it.
 	SnapshotDir string // R5 writes snapshot files to this directory.
+
+	HeartbeatInterval time.Duration // If set (with CoordID), the node tells the coordinator it is alive this often.
 }
 
 // Node holds all of one node's state in the messaging layer.
@@ -84,7 +86,17 @@ func NewNode(id NodeID, addr string, peers map[NodeID]string, app App, cfg Confi
 	if err := n.listen(); err != nil {
 		return nil, err
 	}
+	if cfg.CoordID != "" && cfg.HeartbeatInterval > 0 {
+		go n.heartbeats()
+	}
 	return n, nil
+}
+
+// heartbeats runs for the node's lifetime. A failed send is fine: the coordinator notices the silence.
+func (n *Node) heartbeats() {
+	for range time.Tick(n.cfg.HeartbeatInterval) {
+		n.SendMessage(NewHeartbeat(n.id, n.cfg.CoordID))
+	}
 }
 
 func dialWithRetry(addr string, timeout time.Duration) (net.Conn, error) {
