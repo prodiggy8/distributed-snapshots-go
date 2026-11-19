@@ -5,9 +5,14 @@
 package pipeline
 
 import (
+	"bytes"
 	"encoding/binary"
-	"errors"
+	"encoding/gob"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
+	"time"
 
 	"p3/messaging"
 )
@@ -20,30 +25,14 @@ const (
 	CoordID messaging.NodeID = "coord"
 )
 
-// Nodes excludes the coordinator.
 var Nodes = []messaging.NodeID{Source, Fraud1, Fraud2, Ledger}
 
-// Params must be the same on every node.
 type Params struct {
 	Seed      int64
 	NumTxns   uint64
 	Accounts  uint32
 	Window    int // k in the proposal
 	Threshold int
-}
-
-func (p Params) Validate() error {
-	switch {
-	case p.NumTxns == 0:
-		return errors.New("pipeline: NumTxns must be > 0")
-	case p.Accounts == 0:
-		return errors.New("pipeline: Accounts must be > 0")
-	case p.Window <= 0:
-		return errors.New("pipeline: Window must be > 0")
-	case p.Threshold <= 0:
-		return errors.New("pipeline: Threshold must be > 0")
-	}
-	return nil
 }
 
 type Txn struct {
@@ -56,18 +45,7 @@ type Txn struct {
 // GenTxn depends only on (seed, i), so the source's state is just i.
 func GenTxn(p Params, i uint64) Txn {
 	r := splitmix64(uint64(p.Seed) ^ (i * 0x9E3779B97F4A7C15))
-	return Txn{
-		ID:      i,
-		Account: uint32(r % uint64(p.Accounts)),
-		Amount:  int64((r>>32)%100000) + 1,
-	}
-}
-
-func CheckerFor(account uint32) messaging.NodeID {
-	if account%2 == 0 {
-		return Fraud1
-	}
-	return Fraud2
+	return Txn{ID: i, Account: uint32(r % uint64(p.Accounts)), Amount: int64((r>>32)%100000) + 1}
 }
 
 func splitmix64(x uint64) uint64 {
@@ -77,27 +55,196 @@ func splitmix64(x uint64) uint64 {
 	return x ^ (x >> 31)
 }
 
-const txnSize = 8 + 4 + 8 + 1
-
-func EncodeTxn(t Txn) []byte {
-	b := make([]byte, txnSize)
-	binary.BigEndian.PutUint64(b[0:], t.ID)
-	binary.BigEndian.PutUint32(b[8:], t.Account)
-	binary.BigEndian.PutUint64(b[12:], uint64(t.Amount))
-	if t.Flagged {
-		b[20] = 1
+func checkerFor(t Txn) messaging.NodeID {
+	if t.Account%2 == 0 {
+		return Fraud1
 	}
+	return Fraud2
+}
+
+// txns use fixed-size binary: gob per message is ~5x slower and backs up the pipeline
+func encodeTxn(t Txn) []byte {
+	b, _ := binary.Append(nil, binary.BigEndian, t)
 	return b
 }
 
-func DecodeTxn(b []byte) (Txn, error) {
-	if len(b) != txnSize {
-		return Txn{}, fmt.Errorf("pipeline: bad txn payload length %d", len(b))
+func decodeTxn(b []byte) (t Txn) {
+	if _, err := binary.Decode(b, binary.BigEndian, &t); err != nil {
+		panic(fmt.Sprintf("pipeline: bad txn: %v", err))
 	}
-	return Txn{
-		ID:      binary.BigEndian.Uint64(b[0:]),
-		Account: binary.BigEndian.Uint32(b[8:]),
-		Amount:  int64(binary.BigEndian.Uint64(b[12:])),
-		Flagged: b[20] == 1,
-	}, nil
+	return t
+}
+
+// state gives a role GetState/RestoreState for any gob-encodable state.
+// both run inside Recv/Poll on the role's own goroutine, so no lock is needed.
+type state[T any] struct{ s T }
+
+func (a *state[T]) GetState() []byte {
+	var b bytes.Buffer
+	gob.NewEncoder(&b).Encode(a.s)
+	return b.Bytes()
+}
+
+func (a *state[T]) RestoreState(b []byte) {
+	var s T
+	if err := gob.NewDecoder(bytes.NewReader(b)).Decode(&s); err != nil {
+		panic(fmt.Sprintf("pipeline: corrupt state: %v", err))
+	}
+	a.s = s
+}
+
+type App interface {
+	messaging.App
+	Run(node *messaging.Node) error
+}
+
+// NewApp returns the role for id; the ledger writes its result into dir.
+func NewApp(id messaging.NodeID, p Params, dir string) App {
+	switch id {
+	case Source:
+		return &source{p: p}
+	case Ledger:
+		return &ledger{p: p, out: filepath.Join(dir, "ledger.json")}
+	}
+	return &checker{p: p}
+}
+
+type source struct {
+	state[uint64] // next txn to send
+	p             Params
+}
+
+// next is bumped before Poll, so a snapshot taken there counts the txn as sent.
+func (s *source) Run(node *messaging.Node) error {
+	for s.s < s.p.NumTxns {
+		t := GenTxn(s.p, s.s)
+		if err := node.Send(checkerFor(t), encodeTxn(t)); err != nil {
+			return err
+		}
+		s.s++
+		node.Poll()
+	}
+	for { // done sending; keep handling snapshot messages
+		if _, _, err := node.Recv(); err != nil {
+			return err
+		}
+	}
+}
+
+// checker flags an account seen more than Threshold times in its last Window txns.
+type checker struct {
+	state[[]uint32] // accounts of the last txns, oldest first
+	p               Params
+}
+
+func (c *checker) check(t Txn) bool {
+	c.s = append(c.s, t.Account)
+	if len(c.s) > c.p.Window {
+		c.s = c.s[1:]
+	}
+	n := 0
+	for _, a := range c.s {
+		if a == t.Account {
+			n++
+		}
+	}
+	return n > c.p.Threshold
+}
+
+// recv and forward happen between two Recvs, so a snapshot never splits them.
+func (c *checker) Run(node *messaging.Node) error {
+	for {
+		_, b, err := node.Recv()
+		if err != nil {
+			return err
+		}
+		t := decodeTxn(b)
+		t.Flagged = c.check(t)
+		if err := node.Send(Ledger, encodeTxn(t)); err != nil {
+			return err
+		}
+	}
+}
+
+type LedgerState struct {
+	Balances map[uint32]int64
+	Applied  uint64
+	Flagged  uint64
+}
+
+type ledger struct {
+	state[LedgerState]
+	p   Params
+	out string
+}
+
+func (l *ledger) apply(t Txn) {
+	switch {
+	case t.Flagged:
+		l.s.Flagged++
+	case l.s.Balances == nil:
+		l.s.Balances = map[uint32]int64{t.Account: t.Amount}
+		l.s.Applied++
+	default:
+		l.s.Balances[t.Account] += t.Amount
+		l.s.Applied++
+	}
+}
+
+// writes the result whenever every txn has been recorded
+func (l *ledger) Run(node *messaging.Node) error {
+	for {
+		_, b, err := node.Recv()
+		if err != nil {
+			return err
+		}
+		l.apply(decodeTxn(b))
+		if l.s.Applied+l.s.Flagged == l.p.NumTxns {
+			out, _ := json.Marshal(l.s)
+			if err := os.WriteFile(l.out, out, 0o644); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+// Expected is the ledger of a failure-free run (S4). it's unique: each
+// checker sees its txns in source order and balances are sums.
+func Expected(p Params) LedgerState {
+	cs := map[messaging.NodeID]*checker{Fraud1: {p: p}, Fraud2: {p: p}}
+	l := &ledger{p: p}
+	for i := uint64(0); i < p.NumTxns; i++ {
+		t := GenTxn(p, i)
+		t.Flagged = cs[checkerFor(t)].check(t)
+		l.apply(t)
+	}
+	return l.s
+}
+
+// Config is the whole cluster's config: one json file read by every process
+// (p3 -id X) and written by the harness.
+type Config struct {
+	Dir    string                                           // each process uses Dir/<id>
+	Addrs  map[messaging.NodeID]string                      // listen address of every process
+	Via    map[messaging.NodeID]map[messaging.NodeID]string // Via[a][b]: address a dials for b (a proxy)
+	Params Params
+
+	SnapshotInterval  time.Duration
+	SnapshotTimeout   time.Duration
+	HeartbeatInterval time.Duration
+	HeartbeatTimeout  time.Duration
+}
+
+// Peers is the address id dials for every other process.
+func (c Config) Peers(id messaging.NodeID) map[messaging.NodeID]string {
+	peers := map[messaging.NodeID]string{}
+	for p, a := range c.Addrs {
+		if p != id {
+			peers[p] = a
+		}
+	}
+	for p, a := range c.Via[id] {
+		peers[p] = a
+	}
+	return peers
 }
