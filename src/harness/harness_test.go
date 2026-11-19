@@ -1,0 +1,170 @@
+package harness
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"p3/messaging"
+	"p3/pipeline"
+)
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "p3-bin-")
+	if err != nil {
+		panic(err)
+	}
+	Bin = filepath.Join(dir, "p3")
+	build := exec.Command("go", "build", "-race", "-o", Bin, "./cmd/p3")
+	build.Dir = ".."
+	if out, err := build.CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "build p3: %v\n%s", err, out)
+		os.Exit(1)
+	}
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+func config(numTxns uint64) pipeline.Config {
+	return pipeline.Config{
+		Params:            pipeline.Params{Seed: 1, NumTxns: numTxns, Accounts: 40, Window: 20, Threshold: 2},
+		SnapshotInterval:  50 * time.Millisecond,
+		SnapshotTimeout:   2 * time.Second,
+		HeartbeatInterval: 50 * time.Millisecond,
+		HeartbeatTimeout:  300 * time.Millisecond,
+	}
+}
+
+// checkRun waits for the ledger and checks it matches a failure-free run (S4),
+// every complete snapshot is consistent (S1), and no crash was reported.
+func checkRun(t *testing.T, c *Cluster) []map[messaging.NodeID]*messaging.SnapshotRecord {
+	t.Helper()
+	got := c.WaitLedger(60 * time.Second)
+	if want := pipeline.Expected(c.Cfg.Params); !reflect.DeepEqual(got, want) {
+		t.Errorf("ledger applied=%d flagged=%d, want applied=%d flagged=%d",
+			got.Applied, got.Flagged, want.Applied, want.Flagged)
+	}
+	var checked []map[messaging.NodeID]*messaging.SnapshotRecord
+	latest := c.State().LatestComplete
+	for id := uint64(1); id <= latest; id++ {
+		snaps := c.Snapshot(id)
+		if snaps == nil {
+			if id == latest {
+				t.Errorf("snapshot %d is marked complete but a part is missing (S2)", id)
+			}
+			continue // abandoned
+		}
+		if err := CheckS1(snaps); err != nil {
+			t.Errorf("snapshot %d: %v", id, err)
+		}
+		checked = append(checked, snaps)
+	}
+	for _, l := range c.coordLog() {
+		if strings.HasPrefix(l.text, "crash") {
+			t.Errorf("false crash detection: %s", l.text)
+		}
+	}
+	t.Logf("checked %d snapshots", len(checked))
+	return checked
+}
+
+func TestHeavyLoad(t *testing.T) {
+	c := Start(t, config(100000), nil)
+	if n := len(checkRun(t, c)); n < 5 {
+		t.Errorf("only %d snapshots under load, want >= 5", n)
+	}
+}
+
+// delaying one checker's link to the ledger leaves messages in flight during snapshots
+func TestSlowLink(t *testing.T) {
+	c := Start(t, config(50000), map[Link]time.Duration{{pipeline.Fraud2, pipeline.Ledger}: 40 * time.Millisecond})
+	inFlight := 0
+	for _, snaps := range checkRun(t, c) {
+		if len(snaps[pipeline.Ledger].ChannelState[pipeline.Fraud2]) > 0 {
+			inFlight++
+		}
+	}
+	if inFlight == 0 {
+		t.Error("no snapshot recorded messages in flight on F2->L")
+	}
+}
+
+// killed, paused and slow nodes are detected within the timeout plus one
+// interval (S5), and snapshots resume once they are back
+func TestCrashDetection(t *testing.T) {
+	c := Start(t, config(1000), map[Link]time.Duration{{pipeline.Ledger, pipeline.CoordID}: 0})
+	c.WaitComplete(1, 5*time.Second)
+	limit := c.Cfg.HeartbeatTimeout + c.Cfg.HeartbeatInterval + 100*time.Millisecond // slack for -race
+
+	detect := func(id messaging.NodeID, fault, undo func()) {
+		t.Helper()
+		start := time.Now()
+		fault()
+		if took := c.WaitLog("crash "+string(id), start, 3*time.Second).Sub(start); took > limit {
+			t.Errorf("%s detected after %v, limit %v", id, took, limit)
+		}
+		start = time.Now()
+		undo()
+		c.WaitLog("recovered "+string(id), start, 3*time.Second)
+	}
+	for _, id := range pipeline.Nodes {
+		detect(id, func() { c.Kill(id) }, func() { c.Run(id) })
+	}
+	detect(pipeline.Fraud2, func() { c.Pause(pipeline.Fraud2) }, func() { c.Resume(pipeline.Fraud2) })
+	detect(pipeline.Ledger,
+		func() { c.Delay(pipeline.Ledger, pipeline.CoordID, 2*c.Cfg.HeartbeatTimeout) },
+		func() { c.Delay(pipeline.Ledger, pipeline.CoordID, 0) })
+
+	c.WaitComplete(c.State().LatestComplete+1, 5*time.Second)
+}
+
+// the coordinator keeps its state across a crash and never reuses a snapshot id
+func TestCoordinatorRestart(t *testing.T) {
+	c := Start(t, config(1000), nil)
+	c.WaitComplete(2, 5*time.Second)
+	c.Kill(pipeline.CoordID)
+	before := c.State()
+	c.Run(pipeline.CoordID)
+	c.WaitComplete(before.LatestComplete+2, 5*time.Second)
+	if after := c.State(); after.LastStarted <= before.LastStarted {
+		t.Fatalf("snapshot ids reused: %+v then %+v", before, after)
+	}
+}
+
+// the checker must reject broken snapshots, or the tests above prove nothing
+func TestCheckS1(t *testing.T) {
+	msgs := func(seqs ...uint64) []*messaging.Message {
+		var out []*messaging.Message
+		for _, s := range seqs {
+			out = append(out, &messaging.Message{Type: messaging.MsgApp, From: "A", To: "B", Seq: s})
+		}
+		return out
+	}
+	// A sent 5 to B; B received 3, so 4 and 5 are in flight
+	snap := func(received uint64, inFlight []*messaging.Message) map[messaging.NodeID]*messaging.SnapshotRecord {
+		return map[messaging.NodeID]*messaging.SnapshotRecord{
+			"A": {Node: "A", Sent: map[messaging.NodeID]uint64{"B": 5}},
+			"B": {Node: "B", Received: map[messaging.NodeID]uint64{"A": received},
+				ChannelState: map[messaging.NodeID][]*messaging.Message{"A": inFlight}},
+		}
+	}
+	if err := CheckS1(snap(3, msgs(4, 5))); err != nil {
+		t.Fatalf("valid snapshot rejected: %v", err)
+	}
+	for name, s := range map[string]map[messaging.NodeID]*messaging.SnapshotRecord{
+		"lost message":        snap(3, msgs(4)),
+		"counted twice":       snap(4, msgs(4, 5)),
+		"received, not sent":  snap(6, nil),
+		"wrong message order": snap(3, msgs(5, 4)),
+	} {
+		if CheckS1(s) == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
