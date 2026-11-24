@@ -34,6 +34,12 @@ func (n *Node) handleControl(m *Message) {
 	}
 	switch m.Type {
 	case MsgSnapshotStart, MsgMarker:
+		if n.restarted {
+			// Joining a snapshot started before the crash would mix this fresh
+			// state into it. The rollback that follows a restart clears this.
+			log.Printf("%s: restarted, ignoring %v until rolled back", n.id, m)
+			return
+		}
 		var from NodeID // Empty for a start message: R1 records every incoming channel.
 		if m.Type == MsgMarker {
 			from = m.From
@@ -91,6 +97,7 @@ func (n *Node) rollback(m *Message) {
 
 	// 4. Enter the new epoch. From now on accept drops anything older.
 	n.SetEpoch(m.Epoch)
+	n.restarted = false
 
 	// 5. Queue the recorded in-flight messages first: they were sent before the snapshot,
 	// so they come before anything a peer sends after its own rollback. They count as
