@@ -303,3 +303,69 @@ func TestMarkerSnapshotID(t *testing.T) {
 		t.Fatal("dropped snapshot 3 was written to disk")
 	}
 }
+
+// TestRollback: L rolls back to snapshot 1 (spec S4). It must restore its state and counts,
+// enter epoch 1, replay F2->L's recorded message before anything else, then release held
+// messages of epoch 1, drop older ones, and keep newer ones held.
+func TestRollback(t *testing.T) {
+	dir := t.TempDir()
+	app := &counterApp{}
+
+	// Snapshot 1 on disk: L had counted 5 messages, received 1 from F1 and 0 from F2,
+	// sent 3 to X, and T2 (seq 1) was in flight on F2->L.
+	saved := &counterApp{count: 5}
+	t2 := &Message{Type: MsgApp, From: "F2", To: "L", Seq: 1, Epoch: 0, Payload: []byte("T2")}
+	if err := writeSnapshot(dir, &SnapshotRecord{
+		SnapshotID:   1,
+		Node:         "L",
+		State:        saved.GetState(),
+		ChannelState: map[NodeID][]*Message{"F2": {t2}},
+		Sent:         map[NodeID]uint64{"X": 3},
+		Received:     map[NodeID]uint64{"F1": 1, "F2": 0},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	n := &Node{
+		id:      "L",
+		app:     app,
+		cfg:     Config{SnapshotDir: dir},
+		out:     map[NodeID]*peerConn{"X": {seq: 9}}, // Before rollback L had sent 9 to X.
+		inbox:   make(chan *Message, 10),
+		recvSeq: map[NodeID]uint64{"F1": 7, "F2": 6},
+	}
+	// Held before the rollback: one from the epoch L is rolling back into, one older, one newer.
+	t7 := &Message{Type: MsgApp, From: "F2", To: "L", Seq: 2, Epoch: 1, Payload: []byte("T7")}
+	oldHeld := &Message{Type: MsgApp, From: "F1", To: "L", Epoch: 0, Payload: []byte("old")}
+	newer := &Message{Type: MsgApp, From: "F1", To: "L", Epoch: 2, Payload: []byte("newer")}
+	n.held = []*Message{t7, oldHeld, newer}
+
+	// Inbox: the rollback, then a new epoch-1 message from F1.
+	n.inbox <- &Message{Type: MsgRollback, From: "coord", To: "L", SnapshotID: 1, Epoch: 1}
+	n.inbox <- &Message{Type: MsgApp, From: "F1", To: "L", Seq: 2, Epoch: 1, Payload: []byte("F1-new")}
+
+	// Order: recorded in-flight T2, then held T7, then the inbox.
+	for _, want := range []string{"T2", "T7", "F1-new"} {
+		_, data, _ := n.Recv()
+		if string(data) != want {
+			t.Fatalf("Recv returned %q, want %q", data, want)
+		}
+	}
+
+	if app.count != 5 {
+		t.Errorf("app count = %d, want 5 (restored from the snapshot)", app.count)
+	}
+	if n.currentEpoch() != 1 {
+		t.Errorf("epoch = %d, want 1", n.currentEpoch())
+	}
+	if n.out["X"].seq != 3 {
+		t.Errorf("sent to X = %d, want 3 (restored)", n.out["X"].seq)
+	}
+	// Restored to F1:1, F2:0, then T2, T7 (F2) and F1-new (F1) were delivered.
+	if n.recvSeq["F1"] != 2 || n.recvSeq["F2"] != 2 {
+		t.Errorf("recvSeq = %v, want F1:2 F2:2", n.recvSeq)
+	}
+	if len(n.held) != 1 || n.held[0] != newer {
+		t.Errorf("held = %v, want only the epoch-2 message", n.held)
+	}
+}
