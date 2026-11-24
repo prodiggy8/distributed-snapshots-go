@@ -2,7 +2,6 @@ package messaging
 
 import (
 	"encoding/binary"
-	"encoding/gob"
 	"testing"
 	"time"
 )
@@ -53,6 +52,9 @@ func TestSnapshotConsistentCut(t *testing.T) {
 			t.Fatalf("start %s: %v", r.id, r.err)
 		}
 		nodes[r.id] = r.n
+	}
+	for _, n := range nodes {
+		defer n.Close()
 	}
 
 	stop := make(chan struct{})
@@ -144,9 +146,9 @@ func TestSnapshotConsistentCut(t *testing.T) {
 	}
 }
 
-// TestSendOnlyInitiator: the initiator A only calls Send (never Recv or Poll), like the
-// pipeline's source S. Send must still handle the start message and markers, so the
-// snapshot completes while A keeps sending, and channel A->B passes the S1 check.
+// TestSendOnlyInitiator: the initiator A never calls Recv, like the pipeline's source S.
+// It calls Poll between sends, so the snapshot still completes while A keeps sending,
+// and channel A->B passes the S1 check.
 func TestSendOnlyInitiator(t *testing.T) {
 	dir := t.TempDir()
 	addrs := map[NodeID]string{
@@ -188,7 +190,7 @@ func TestSendOnlyInitiator(t *testing.T) {
 	stop := make(chan struct{})
 	defer close(stop)
 
-	// A: only Send, no Poll.
+	// A: Send, then Poll between sends.
 	go func() {
 		for {
 			select {
@@ -197,6 +199,7 @@ func TestSendOnlyInitiator(t *testing.T) {
 			default:
 			}
 			nodes["A"].Send("B", []byte("x"))
+			nodes["A"].Poll()
 			time.Sleep(time.Millisecond)
 		}
 	}()
@@ -251,8 +254,7 @@ func TestMarkerSnapshotID(t *testing.T) {
 		app:      &counterApp{},
 		cfg:      Config{SnapshotDir: dir},
 		appPeers: []NodeID{"A", "C"},
-		encoders: make(map[NodeID]*gob.Encoder),
-		sendSeq:  make(map[NodeID]uint64),
+		out:      make(map[NodeID]*peerConn),
 		recvSeq:  make(map[NodeID]uint64),
 	}
 	inProgress := func(want uint64) {

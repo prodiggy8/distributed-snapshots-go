@@ -3,6 +3,7 @@ package messaging
 import (
 	"encoding/gob"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -18,6 +19,8 @@ type App interface {
 type Config struct {
 	CoordID     NodeID // Coordinator's name, e.g. "coord". R5 sends "done" to it; markers exclude it.
 	SnapshotDir string // R5 writes snapshot files to this directory.
+
+	HeartbeatInterval time.Duration // If set (with CoordID), the node tells the coordinator it is alive this often.
 }
 
 // Node holds all of one node's state in the messaging layer.
@@ -29,10 +32,9 @@ type Node struct {
 	cfg      Config
 	appPeers []NodeID // All nodes except self and the coordinator: markers go to them, and we wait for theirs.
 
-	mu       sync.Mutex // Guards the three fields below.
-	encoders map[NodeID]*gob.Encoder
-	sendSeq  map[NodeID]uint64 // Number of app messages sent on me -> peer.
-	epoch    uint64
+	mu    sync.Mutex // Guards out and epoch.
+	out   map[NodeID]*peerConn
+	epoch uint64
 
 	inbox chan *Message
 
@@ -48,44 +50,53 @@ type Node struct {
 	lastSnapID uint64            // Highest snapshot ID this node has started; older markers are ignored.
 }
 
-// NewNode starts a node: listen first, then connect to every other node.
+// peerConn is the outgoing connection to one peer. Its lock covers numbering and writing,
+// so a send stuck on one slow peer does not block sends to others (e.g. heartbeats).
+type peerConn struct {
+	mu   sync.Mutex
+	conn net.Conn // nil until the first send, and after the peer closes it.
+	enc  *gob.Encoder
+	seq  uint64 // Number of app messages sent to this peer.
+}
+
+// NewNode starts listening. Connections to peers are opened on the first send, so a
+// peer that is not up yet does not stop the node from starting.
 // app and cfg are for snapshots; nodes that do not take part (such as the coordinator) pass nil and Config{}.
 func NewNode(id NodeID, addr string, peers map[NodeID]string, app App, cfg Config) (*Node, error) {
 	n := &Node{
-		id:       id,
-		addr:     addr,
-		peers:    peers,
-		app:      app,
-		cfg:      cfg,
-		encoders: make(map[NodeID]*gob.Encoder),
-		sendSeq:  make(map[NodeID]uint64),
-		inbox:    make(chan *Message, 1024),
-		recvSeq:  make(map[NodeID]uint64),
+		id:      id,
+		addr:    addr,
+		peers:   peers,
+		app:     app,
+		cfg:     cfg,
+		out:     make(map[NodeID]*peerConn),
+		inbox:   make(chan *Message, 1024),
+		recvSeq: make(map[NodeID]uint64),
 	}
 
-	// appPeers: every node except self and the coordinator.
 	for p := range peers {
-		if p != id && p != cfg.CoordID {
+		if p == id {
+			continue
+		}
+		n.out[p] = &peerConn{}
+		if p != cfg.CoordID { // appPeers: every node except self and the coordinator.
 			n.appPeers = append(n.appPeers, p)
 		}
 	}
-
 	if err := n.listen(); err != nil {
 		return nil, err
 	}
-	for peerID, peerAddr := range peers {
-		if peerID == id {
-			continue
-		}
-		conn, err := dialWithRetry(peerAddr, 10*time.Second)
-		if err != nil {
-			n.Close() // Release the listener and the connections opened so far.
-			return nil, fmt.Errorf("connect to %s: %v", peerID, err)
-		}
-		n.trackConn(conn)
-		n.encoders[peerID] = gob.NewEncoder(conn)
+	if cfg.CoordID != "" && cfg.HeartbeatInterval > 0 {
+		go n.heartbeats()
 	}
 	return n, nil
+}
+
+// heartbeats runs for the node's lifetime. A failed send is fine: the coordinator notices the silence.
+func (n *Node) heartbeats() {
+	for range time.Tick(n.cfg.HeartbeatInterval) {
+		n.SendMessage(NewHeartbeat(n.id, n.cfg.CoordID))
+	}
 }
 
 func dialWithRetry(addr string, timeout time.Duration) (net.Conn, error) {
@@ -164,32 +175,65 @@ func (n *Node) readLoop(conn net.Conn) {
 
 // ---------- Send: steps 1, 2, 3 ----------
 
-// Send is for the application: it sends one app message.
-// It first handles any control messages that have already arrived (Poll), so a send-only
-// node like S still starts snapshots and forwards markers. A snapshot taken here records
-// this message as not yet sent.
+// Send is for the application: it sends one app message. It does not handle control
+// messages, so state is never saved between an app's Recv and the Sends that follow it.
+// A node that only sends (like S) must call Poll between sends.
 // Call Send only from the app goroutine (the same one that calls Recv).
 func (n *Node) Send(to NodeID, payload []byte) error {
-	n.Poll()
 	return n.SendMessage(NewAppMessage(n.id, to, payload))
 }
 
 func (n *Node) SendMessage(m *Message) error {
 	n.mu.Lock()
-	defer n.mu.Unlock()
-
-	enc, ok := n.encoders[m.To]
+	pc, ok := n.out[m.To]
+	epoch := n.epoch
+	n.mu.Unlock()
 	if !ok {
-		return fmt.Errorf("send %v: no connection to %s", m, m.To)
+		return fmt.Errorf("send %v: unknown peer %s", m, m.To)
 	}
-	m.Epoch = n.epoch
-	if m.Type == MsgApp {
-		n.sendSeq[m.To]++
-		m.Seq = n.sendSeq[m.To]
+
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	m.Epoch = epoch
+	if m.Type == MsgApp { // Only app messages get a sequence number.
+		pc.seq++
+		m.Seq = pc.seq
 	}
-	if err := enc.Encode(m); err != nil {
-		return fmt.Errorf("send %v: %v", m, err)
+	// Try the current connection, then once more on a fresh one (the peer may have restarted).
+	for try := 0; try < 2; try++ {
+		if pc.conn == nil {
+			if err := n.dial(m.To, pc); err != nil {
+				return fmt.Errorf("send %v: %v", m, err)
+			}
+		}
+		if pc.enc.Encode(m) == nil {
+			return nil
+		}
+		pc.conn.Close()
+		pc.conn, pc.enc = nil, nil
 	}
+	return fmt.Errorf("send %v: write failed twice", m)
+}
+
+// dial connects to peer, retrying for up to a second (it may be starting). Called with pc.mu held.
+// A goroutine reads the connection only to notice when the peer closes it, so the next send
+// redials instead of writing into a dead connection and losing the message.
+func (n *Node) dial(peer NodeID, pc *peerConn) error {
+	conn, err := dialWithRetry(n.peers[peer], time.Second)
+	if err != nil {
+		return err
+	}
+	n.trackConn(conn) // So Close can release it.
+	pc.conn, pc.enc = conn, gob.NewEncoder(conn)
+	go func() {
+		io.Copy(io.Discard, conn) // Returns when the peer closes the connection.
+		pc.mu.Lock()
+		if pc.conn == conn {
+			conn.Close()
+			pc.conn, pc.enc = nil, nil
+		}
+		pc.mu.Unlock()
+	}()
 	return nil
 }
 
@@ -209,7 +253,7 @@ func (n *Node) Recv() (NodeID, []byte, error) {
 }
 
 // Poll does not block: it handles control messages that have already arrived and returns.
-// Send calls it automatically. Call it yourself only if the app goes a long time without calling Send or Recv.
+// A node that only sends (like S) calls it between sends, where its state is consistent.
 func (n *Node) Poll() {
 	for n.pending == nil {
 		select {

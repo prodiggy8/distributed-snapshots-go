@@ -155,7 +155,15 @@ func writeSnapshot(dir string, rec *SnapshotRecord) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	d, err := os.Open(dir) // Sync the directory so the rename itself survives a crash.
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // LoadSnapshot reads what a node saved for a given snapshot.
@@ -172,11 +180,17 @@ func LoadSnapshot(dir string, id uint64, node NodeID) (*SnapshotRecord, error) {
 	return rec, nil
 }
 
-// sendState returns a copy of the send counts and the current epoch, read together under the lock.
+// sendState returns a copy of the send counts and the current epoch.
 func (n *Node) sendState() (map[NodeID]uint64, uint64) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return copyMap(n.sendSeq), n.epoch
+	sent := make(map[NodeID]uint64, len(n.out))
+	for p, pc := range n.out {
+		pc.mu.Lock()
+		sent[p] = pc.seq
+		pc.mu.Unlock()
+	}
+	return sent, n.epoch
 }
 
 func copyMap(m map[NodeID]uint64) map[NodeID]uint64 {
