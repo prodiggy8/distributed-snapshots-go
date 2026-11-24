@@ -194,6 +194,12 @@ func (c *Cluster) WaitLog(text string, since time.Time, timeout time.Duration) t
 	return time.Time{}
 }
 
+// Logged reports whether id's log (all its runs) contains text.
+func (c *Cluster) Logged(id messaging.NodeID, text string) bool {
+	b, _ := os.ReadFile(c.logPath(id))
+	return strings.Contains(string(b), text)
+}
+
 // Snapshot loads every node's part of snapshot id, or nil if a part is missing.
 func (c *Cluster) Snapshot(id uint64) map[messaging.NodeID]*messaging.SnapshotRecord {
 	snaps := map[messaging.NodeID]*messaging.SnapshotRecord{}
