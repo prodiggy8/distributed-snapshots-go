@@ -179,12 +179,13 @@ func (c *Cluster) coordLog() []logLine {
 	return out
 }
 
-// WaitLog waits for the coordinator to log text at or after since, and returns when it did.
+// WaitLog waits for a coordinator log line starting with text, logged at or
+// after since, and returns when it was logged.
 func (c *Cluster) WaitLog(text string, since time.Time, timeout time.Duration) time.Time {
 	c.t.Helper()
 	for end := time.Now().Add(timeout); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 		for _, l := range c.coordLog() {
-			if l.text == text && !l.at.Before(since) {
+			if strings.HasPrefix(l.text, text) && !l.at.Before(since) {
 				return l.at
 			}
 		}

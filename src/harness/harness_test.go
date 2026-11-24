@@ -41,32 +41,46 @@ func config(numTxns uint64) pipeline.Config {
 	}
 }
 
-// checkRun waits for the ledger and checks it matches a failure-free run (S4),
-// every complete snapshot is consistent (S1), and no crash was reported.
-func checkRun(t *testing.T, c *Cluster) []map[messaging.NodeID]*messaging.SnapshotRecord {
+// checkRun waits for the ledger and checks it matches a failure-free run (S4)
+// and every complete snapshot is consistent (S1) with one epoch per snapshot,
+// never going back (S3). without failures, no crash may be reported; with
+// them, every rollback must target a complete snapshot (S2).
+func checkRun(t *testing.T, c *Cluster, failures bool) []map[messaging.NodeID]*messaging.SnapshotRecord {
 	t.Helper()
-	got := c.WaitLedger(60 * time.Second)
+	got := c.WaitLedger(20 * time.Second)
 	if want := pipeline.Expected(c.Cfg.Params); !reflect.DeepEqual(got, want) {
 		t.Errorf("ledger applied=%d flagged=%d, want applied=%d flagged=%d",
 			got.Applied, got.Flagged, want.Applied, want.Flagged)
 	}
 	var checked []map[messaging.NodeID]*messaging.SnapshotRecord
-	latest := c.State().LatestComplete
-	for id := uint64(1); id <= latest; id++ {
+	var epoch uint64
+	for _, l := range c.coordLog() { // only complete snapshots: abandoned ones may be half-written
+		var id uint64
+		if _, err := fmt.Sscanf(l.text, "snapshot %d complete", &id); err != nil {
+			continue
+		}
 		snaps := c.Snapshot(id)
 		if snaps == nil {
-			if id == latest {
-				t.Errorf("snapshot %d is marked complete but a part is missing (S2)", id)
-			}
-			continue // abandoned
+			t.Errorf("snapshot %d is complete but a part is missing (S2)", id)
+			continue
 		}
 		if err := CheckS1(snaps); err != nil {
 			t.Errorf("snapshot %d: %v", id, err)
 		}
+		for n, s := range snaps {
+			if s.Epoch < epoch || s.Epoch != snaps[pipeline.Source].Epoch {
+				t.Errorf("snapshot %d: %s has epoch %d, after epoch %d (S3)", id, n, s.Epoch, epoch)
+			}
+		}
+		epoch = snaps[pipeline.Source].Epoch
 		checked = append(checked, snaps)
 	}
 	for _, l := range c.coordLog() {
-		if strings.HasPrefix(l.text, "crash") {
+		var to, e uint64
+		if _, err := fmt.Sscanf(l.text, "rollback to snapshot %d, epoch %d", &to, &e); err == nil && to > 0 && c.Snapshot(to) == nil {
+			t.Errorf("%s: not a complete snapshot (S2)", l.text)
+		}
+		if !failures && strings.HasPrefix(l.text, "crash") {
 			t.Errorf("false crash detection: %s", l.text)
 		}
 	}
@@ -76,7 +90,7 @@ func checkRun(t *testing.T, c *Cluster) []map[messaging.NodeID]*messaging.Snapsh
 
 func TestHeavyLoad(t *testing.T) {
 	c := Start(t, config(100000), nil)
-	if n := len(checkRun(t, c)); n < 5 {
+	if n := len(checkRun(t, c, false)); n < 5 {
 		t.Errorf("only %d snapshots under load, want >= 5", n)
 	}
 }
@@ -85,7 +99,7 @@ func TestHeavyLoad(t *testing.T) {
 func TestSlowLink(t *testing.T) {
 	c := Start(t, config(50000), map[Link]time.Duration{{pipeline.Fraud2, pipeline.Ledger}: 40 * time.Millisecond})
 	inFlight := 0
-	for _, snaps := range checkRun(t, c) {
+	for _, snaps := range checkRun(t, c, false) {
 		if len(snaps[pipeline.Ledger].ChannelState[pipeline.Fraud2]) > 0 {
 			inFlight++
 		}
@@ -122,6 +136,33 @@ func TestCrashDetection(t *testing.T) {
 		func() { c.Delay(pipeline.Ledger, pipeline.CoordID, 0) })
 
 	c.WaitComplete(c.State().LatestComplete+1, 5*time.Second)
+}
+
+// T3: kill each node right after a snapshot completes; after every rollback the
+// run still ends with the failure-free ledger (S4) and keeps going (S6)
+func TestKillBetweenSnapshots(t *testing.T) {
+	c := Start(t, config(200000), nil)
+	for _, id := range pipeline.Nodes {
+		c.WaitComplete(c.State().LatestComplete+1, 10*time.Second)
+		start := time.Now()
+		c.Kill(id)
+		c.WaitLog("crash "+string(id), start, 3*time.Second)
+		c.Run(id)
+		c.WaitLog("rollback complete", start, 10*time.Second)
+	}
+	checkRun(t, c, true)
+}
+
+// T7: a paused node is wrongly taken for crashed; the extra rollback is harmless
+func TestPausedNode(t *testing.T) {
+	c := Start(t, config(200000), nil)
+	c.WaitComplete(2, 10*time.Second)
+	start := time.Now()
+	c.Pause(pipeline.Fraud2)
+	c.WaitLog("crash F2", start, 3*time.Second)
+	c.Resume(pipeline.Fraud2)
+	c.WaitLog("rollback complete", start, 10*time.Second)
+	checkRun(t, c, true)
 }
 
 // the coordinator keeps its state across a crash and never reuses a snapshot id
