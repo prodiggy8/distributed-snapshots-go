@@ -1,6 +1,7 @@
 package messaging
 
 import (
+	"encoding/binary"
 	"encoding/gob"
 	"fmt"
 	"io"
@@ -96,9 +97,14 @@ func NewNode(id NodeID, addr string, peers map[NodeID]string, app App, cfg Confi
 }
 
 // heartbeats runs for the node's lifetime. A failed send is fine: the coordinator notices the silence.
+// Each heartbeat carries the process start time, so the coordinator also notices a restart
+// that was faster than the heartbeat timeout.
 func (n *Node) heartbeats() {
+	started := binary.BigEndian.AppendUint64(nil, uint64(time.Now().UnixNano()))
 	for range time.Tick(n.cfg.HeartbeatInterval) {
-		n.SendMessage(NewHeartbeat(n.id, n.cfg.CoordID))
+		hb := NewHeartbeat(n.id, n.cfg.CoordID)
+		hb.Payload = started
+		n.SendMessage(hb)
 	}
 }
 
