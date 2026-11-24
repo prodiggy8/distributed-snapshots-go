@@ -178,18 +178,34 @@ func (n *Node) SendMessage(m *Message) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	enc, ok := n.encoders[m.To]
+	enc, ok := n.encoders[m.To] // The connection to m.To, set up in NewNode or by redial.
 	if !ok {
 		return fmt.Errorf("send %v: no connection to %s", m, m.To)
 	}
 	m.Epoch = n.epoch
-	if m.Type == MsgApp {
+	if m.Type == MsgApp { // Only app messages get a sequence number.
 		n.sendSeq[m.To]++
 		m.Seq = n.sendSeq[m.To]
 	}
-	if err := enc.Encode(m); err != nil {
+	if enc.Encode(m) == nil { // Try the current connection first.
+		return nil
+	}
+	// The write failed: the peer may have restarted. Connect again once and retry.
+	if err := n.redial(m.To); err != nil {
 		return fmt.Errorf("send %v: %v", m, err)
 	}
+	return n.encoders[m.To].Encode(m)
+}
+
+// redial connects to peer again and replaces its encoder.
+// Called from SendMessage when a write fails, with n.mu held.
+func (n *Node) redial(peer NodeID) error {
+	conn, err := net.DialTimeout("tcp", n.peers[peer], time.Second) // Wait at most 1 second.
+	if err != nil {
+		return err // The peer is not up yet.
+	}
+	n.trackConn(conn)                       // So Close can release it.
+	n.encoders[peer] = gob.NewEncoder(conn) // Later sends use the new connection.
 	return nil
 }
 
