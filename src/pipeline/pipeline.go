@@ -10,6 +10,7 @@ import (
 	"encoding/gob"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"time"
@@ -85,8 +86,13 @@ func (a *state[T]) GetState() []byte {
 	return b.Bytes()
 }
 
+// RestoreState(nil) is the initial state (rollback to snapshot 0).
 func (a *state[T]) RestoreState(b []byte) {
 	var s T
+	if b == nil {
+		a.s = s
+		return
+	}
 	if err := gob.NewDecoder(bytes.NewReader(b)).Decode(&s); err != nil {
 		panic(fmt.Sprintf("pipeline: corrupt state: %v", err))
 	}
@@ -115,19 +121,25 @@ type source struct {
 }
 
 // next is bumped before Poll, so a snapshot taken there counts the txn as sent.
+// it keeps polling after the last txn, since a rollback can move next back.
 func (s *source) Run(node *messaging.Node) error {
-	for s.s < s.p.NumTxns {
-		t := GenTxn(s.p, s.s)
-		if err := node.Send(checkerFor(t), encodeTxn(t)); err != nil {
-			return err
+	for {
+		if s.s < s.p.NumTxns {
+			t := GenTxn(s.p, s.s)
+			send(node, checkerFor(t), t)
+			s.s++
+		} else {
+			time.Sleep(10 * time.Millisecond)
 		}
-		s.s++
 		node.Poll()
 	}
-	for { // done sending; keep handling snapshot messages
-		if _, _, err := node.Recv(); err != nil {
-			return err
-		}
+}
+
+// send only logs errors: a send fails when the peer is down, and the rollback
+// that follows its crash or restart discards this work anyway.
+func send(node *messaging.Node, to messaging.NodeID, t Txn) {
+	if err := node.Send(to, encodeTxn(t)); err != nil {
+		log.Print(err)
 	}
 }
 
@@ -160,9 +172,7 @@ func (c *checker) Run(node *messaging.Node) error {
 		}
 		t := decodeTxn(b)
 		t.Flagged = c.check(t)
-		if err := node.Send(Ledger, encodeTxn(t)); err != nil {
-			return err
-		}
+		send(node, Ledger, t)
 	}
 }
 
@@ -191,7 +201,6 @@ func (l *ledger) apply(t Txn) {
 	}
 }
 
-// writes the result whenever every txn has been recorded
 func (l *ledger) Run(node *messaging.Node) error {
 	for {
 		_, b, err := node.Recv()
@@ -200,11 +209,27 @@ func (l *ledger) Run(node *messaging.Node) error {
 		}
 		l.apply(decodeTxn(b))
 		if l.s.Applied+l.s.Flagged == l.p.NumTxns {
-			out, _ := json.Marshal(l.s)
-			if err := os.WriteFile(l.out, out, 0o644); err != nil {
-				return err
-			}
+			l.writeResult()
 		}
+	}
+}
+
+// RestoreState also syncs the result file, so it never shows a result from
+// before a rollback.
+func (l *ledger) RestoreState(b []byte) {
+	l.state.RestoreState(b)
+	l.writeResult()
+}
+
+// the result file exists only while every txn is recorded
+func (l *ledger) writeResult() {
+	if l.s.Applied+l.s.Flagged != l.p.NumTxns {
+		os.Remove(l.out)
+		return
+	}
+	out, _ := json.Marshal(l.s)
+	if err := os.WriteFile(l.out, out, 0o644); err != nil {
+		log.Print(err)
 	}
 }
 
