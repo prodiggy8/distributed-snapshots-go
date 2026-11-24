@@ -256,6 +256,50 @@ func TestKillCoordinator(t *testing.T) {
 	checkRun(t, c, true)
 }
 
+// TestDemo kills a fraud checker and narrates the crash, the rollback and the
+// final ledger from the coordinator's log. run with go test -run Demo -v
+func TestDemo(t *testing.T) {
+	var c *Cluster
+	start, shown := time.Now(), 0
+	say := func(at time.Time, text string) {
+		if testing.Verbose() {
+			fmt.Printf("%6.2fs  %s\n", at.Sub(start).Seconds(), text)
+		}
+	}
+	show := func() { // coordinator lines logged since the last call
+		lines := c.coordLog()
+		for _, l := range lines[shown:] {
+			say(l.at, l.text)
+		}
+		shown = len(lines)
+	}
+	cfg := config(200000)
+	cfg.SnapshotInterval = 200 * time.Millisecond
+	c = Start(t, cfg, nil)
+	say(start, "demo: source, two fraud checkers, ledger and coordinator, each its own process")
+
+	c.WaitComplete(2, 10*time.Second)
+	show()
+	killed := time.Now()
+	say(killed, "demo: killing F1")
+	c.Kill(pipeline.Fraud1)
+	detected := c.WaitLog("crash F1", killed, 3*time.Second)
+	show()
+	say(detected, fmt.Sprintf("demo: crash detected %v after the kill", detected.Sub(killed).Round(time.Millisecond)))
+
+	say(time.Now(), "demo: restarting F1")
+	c.Run(pipeline.Fraud1)
+	c.WaitLog("rollback complete", killed, 10*time.Second)
+	c.WaitComplete(c.State().LatestComplete+1, 10*time.Second)
+	show()
+
+	checkRun(t, c, true)
+	if got := c.WaitLedger(time.Second); !t.Failed() {
+		say(time.Now(), fmt.Sprintf("demo: ledger has %d applied and %d flagged, same as a run without failures",
+			got.Applied, got.Flagged))
+	}
+}
+
 // the checker must reject broken snapshots, or the tests above prove nothing
 func TestCheckS1(t *testing.T) {
 	msgs := func(seqs ...uint64) []*messaging.Message {
