@@ -50,6 +50,7 @@ type Node struct {
 	snap       *snapshotState    // Snapshot in progress; nil means none.
 	lastSnapID uint64            // Highest snapshot ID this node has started; older markers are ignored.
 	held       []*Message        // Messages from a newer epoch, kept until this node rolls back to that epoch.
+	queued     []*Message        // Handled before the inbox: after a rollback, the recorded in-flight messages, then held messages of the new epoch.
 }
 
 // peerConn is the outgoing connection to one peer. Its lock covers numbering and writing,
@@ -261,19 +262,25 @@ func (n *Node) Recv() (NodeID, []byte, error) {
 // A node that only sends (like S) calls it between sends, where its state is consistent.
 func (n *Node) Poll() {
 	for n.pending == nil {
-		select {
-		case m := <-n.inbox:
-			if !n.accept(m) { // Drop or hold by epoch (S3).
-				continue
+		var m *Message
+		if len(n.queued) > 0 {
+			m = n.queued[0]
+			n.queued = n.queued[1:]
+		} else {
+			select {
+			case m = <-n.inbox:
+			default:
+				return // Nothing waiting.
 			}
-			if m.Type == MsgApp {
-				n.pending = m
-				return
-			}
-			n.handleControl(m)
-		default:
+		}
+		if !n.accept(m) { // Drop or hold by epoch (S3).
+			continue
+		}
+		if m.Type == MsgApp {
+			n.pending = m // Keep it for the next Recv, so order is preserved.
 			return
 		}
+		n.handleControl(m)
 	}
 }
 
@@ -306,6 +313,11 @@ func (n *Node) accept(m *Message) bool {
 }
 
 func (n *Node) next() *Message {
+	if len(n.queued) > 0 {
+		m := n.queued[0]
+		n.queued = n.queued[1:]
+		return m
+	}
 	if n.pending != nil {
 		m := n.pending
 		n.pending = nil
