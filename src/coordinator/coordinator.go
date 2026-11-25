@@ -1,9 +1,11 @@
-// package coordinator starts snapshots, records completions and detects
-// crashes from heartbeats. it logs one line per event ("crash F2",
-// "snapshot 3 complete"), which the harness reads.
+// package coordinator starts snapshots, records completions, detects crashes
+// and restarts from heartbeats, and rolls every node back to the latest
+// complete snapshot. it logs one line per event ("crash F2", "snapshot 3
+// complete", "rollback complete, epoch 2"), which the harness reads.
 package coordinator
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"log"
 	"os"
@@ -40,7 +42,11 @@ type coord struct {
 	st         State
 	lastSeen   map[messaging.NodeID]time.Time
 	crashed    map[messaging.NodeID]bool
-	snap       uint64 // in-progress snapshot, 0 if none
+	started    map[messaging.NodeID]uint64 // process start time from heartbeats
+	epochOf    map[messaging.NodeID]uint64 // epoch from heartbeats
+	needRoll   bool                        // a crash or restart since the last rollback
+	rolling    bool                        // some node hasn't reached the current epoch yet
+	snap       uint64                      // in-progress snapshot, 0 if none
 	snapStart  time.Time
 	done       map[messaging.NodeID]bool
 	lastSnapAt time.Time
@@ -54,7 +60,9 @@ func Run(node *messaging.Node, cfg Config) {
 	}
 	now := time.Now()
 	c := &coord{cfg: cfg, node: node, st: st, lastSeen: map[messaging.NodeID]time.Time{},
-		crashed: map[messaging.NodeID]bool{}, lastSnapAt: now}
+		crashed: map[messaging.NodeID]bool{}, started: map[messaging.NodeID]uint64{},
+		epochOf: map[messaging.NodeID]uint64{}, lastSnapAt: now}
+	node.SetEpoch(st.Epoch) // so our messages carry the current epoch
 	for _, id := range cfg.Nodes {
 		c.lastSeen[id] = now // a full timeout to send the first heartbeat
 	}
@@ -73,15 +81,30 @@ func (c *coord) recvLoop() {
 		c.mu.Lock()
 		switch m.Type {
 		case messaging.MsgHeartbeat:
-			c.lastSeen[m.From] = time.Now()
-			if c.crashed[m.From] {
-				delete(c.crashed, m.From)
-				log.Printf("recovered %s", m.From)
-			}
+			c.onHeartbeat(m)
 		case messaging.MsgSnapshotDone:
 			c.onDone(m)
 		}
 		c.mu.Unlock()
+	}
+}
+
+func (c *coord) onHeartbeat(m *messaging.Message) {
+	c.lastSeen[m.From] = time.Now()
+	c.epochOf[m.From] = m.Epoch
+	if c.crashed[m.From] {
+		delete(c.crashed, m.From)
+		log.Printf("recovered %s", m.From)
+	}
+	if len(m.Payload) == 8 {
+		start := binary.BigEndian.Uint64(m.Payload)
+		if old, ok := c.started[m.From]; ok && old != start {
+			// restarted faster than the timeout: its state is gone all the same
+			log.Printf("restart %s", m.From)
+			c.needRoll = true
+			c.abandon()
+		}
+		c.started[m.From] = start
 	}
 }
 
@@ -107,6 +130,7 @@ func (c *coord) tick(now time.Time) {
 	for _, id := range c.cfg.Nodes {
 		if !c.crashed[id] && now.Sub(c.lastSeen[id]) > c.cfg.HeartbeatTimeout {
 			c.crashed[id] = true
+			c.needRoll = true
 			log.Printf("crash %s", id)
 			c.abandon()
 		}
@@ -114,7 +138,14 @@ func (c *coord) tick(now time.Time) {
 	if c.snap != 0 && now.Sub(c.snapStart) > c.cfg.SnapshotTimeout {
 		c.abandon()
 	}
-	if c.snap != 0 || len(c.crashed) > 0 || now.Sub(c.lastSnapAt) < c.cfg.SnapshotInterval {
+	if len(c.crashed) > 0 {
+		return // roll back once every crashed node is back, or it would miss messages
+	}
+	if c.needRoll {
+		c.rollback()
+	}
+	if c.rollForward() || len(c.epochOf) < len(c.cfg.Nodes) ||
+		c.snap != 0 || now.Sub(c.lastSnapAt) < c.cfg.SnapshotInterval {
 		return
 	}
 	st := c.st
@@ -127,6 +158,40 @@ func (c *coord) tick(now time.Time) {
 	log.Printf("snapshot %d started", id)
 	// off the tick goroutine so a blocked send can't delay crash detection
 	go c.node.SendMessage(messaging.NewSnapshotStart(c.cfg.ID, c.cfg.Initiator, id))
+}
+
+// rollback moves to a new epoch (saved first) whose target is the latest
+// complete snapshot. no snapshot completes during a rollback, so the target
+// can't change under it (S2).
+func (c *coord) rollback() {
+	st := c.st
+	st.Epoch++
+	if !c.save(st) {
+		return
+	}
+	c.node.SetEpoch(st.Epoch)
+	c.needRoll, c.rolling = false, true
+	c.abandon()
+	log.Printf("rollback to snapshot %d, epoch %d", st.LatestComplete, st.Epoch)
+}
+
+// rollForward resends the rollback to every node whose heartbeat shows an older
+// epoch (a restarted coordinator does this too) and reports whether any is left.
+func (c *coord) rollForward() bool {
+	behind := false
+	for id, e := range c.epochOf {
+		if e < c.st.Epoch {
+			behind = true
+			go c.node.SendMessage(messaging.NewRollback(c.cfg.ID, id, c.st.LatestComplete))
+		}
+	}
+	if behind {
+		c.rolling = true
+	} else if c.rolling {
+		c.rolling = false
+		log.Printf("rollback complete, epoch %d", c.st.Epoch)
+	}
+	return behind
 }
 
 func (c *coord) abandon() {

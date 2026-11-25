@@ -179,18 +179,25 @@ func (c *Cluster) coordLog() []logLine {
 	return out
 }
 
-// WaitLog waits for the coordinator to log text at or after since, and returns when it did.
+// WaitLog waits for a coordinator log line starting with text, logged at or
+// after since, and returns when it was logged.
 func (c *Cluster) WaitLog(text string, since time.Time, timeout time.Duration) time.Time {
 	c.t.Helper()
 	for end := time.Now().Add(timeout); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 		for _, l := range c.coordLog() {
-			if l.text == text && !l.at.Before(since) {
+			if strings.HasPrefix(l.text, text) && !l.at.Before(since) {
 				return l.at
 			}
 		}
 	}
 	c.t.Fatalf("coordinator did not log %q within %v", text, timeout)
 	return time.Time{}
+}
+
+// Logged reports whether id's log (all its runs) contains text.
+func (c *Cluster) Logged(id messaging.NodeID, text string) bool {
+	b, _ := os.ReadFile(c.logPath(id))
+	return strings.Contains(string(b), text)
 }
 
 // Snapshot loads every node's part of snapshot id, or nil if a part is missing.
