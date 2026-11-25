@@ -116,3 +116,26 @@ func TestReconnectAfterPeerRestart(t *testing.T) {
 		}
 	}
 }
+
+// TestEpochFilter: a node in epoch 1 drops epoch-0 messages, holds epoch-2 ones,
+// and delivers epoch-1 ones (spec S3).
+func TestEpochFilter(t *testing.T) {
+	n := &Node{id: "L", epoch: 1, inbox: make(chan *Message, 10), recvSeq: make(map[NodeID]uint64)}
+	old := &Message{Type: MsgApp, From: "F2", Epoch: 0, Payload: []byte("old")}
+	newer := &Message{Type: MsgApp, From: "F2", Epoch: 2, Payload: []byte("newer")}
+	cur := &Message{Type: MsgApp, From: "F2", Epoch: 1, Payload: []byte("cur")}
+	n.inbox <- old
+	n.inbox <- newer
+	n.inbox <- cur
+
+	_, data, _ := n.Recv()
+	if string(data) != "cur" {
+		t.Fatalf("Recv returned %q, want \"cur\"", data)
+	}
+	if len(n.held) != 1 || n.held[0] != newer {
+		t.Fatalf("held = %v, want only the epoch-2 message", n.held)
+	}
+	if n.recvSeq["F2"] != 1 {
+		t.Fatalf("recvSeq[F2] = %d, want 1 (dropped and held messages are not counted)", n.recvSeq["F2"])
+	}
+}

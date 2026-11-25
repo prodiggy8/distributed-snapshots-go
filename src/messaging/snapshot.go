@@ -55,8 +55,82 @@ func (n *Node) handleControl(m *Message) {
 			// An older snapshot that is finished or was dropped: a late or duplicate message.
 			log.Printf("%s: ignoring %v (snapshot %d already handled)", n.id, m, m.SnapshotID)
 		}
+	case MsgRollback:
+		n.rollback(m)
 	default:
 		log.Printf("%s: control message not handled yet: %v", n.id, m)
+	}
+}
+
+// rollback handles MsgRollback: it puts this node back into snapshot m.SnapshotID
+// and moves it to epoch m.Epoch (specs S3 and S4).
+func (n *Node) rollback(m *Message) {
+	if m.Epoch <= n.currentEpoch() {
+		return // A duplicate or older rollback: already done.
+	}
+	rec, err := LoadSnapshot(n.cfg.SnapshotDir, m.SnapshotID, n.id)
+	if err != nil {
+		log.Printf("%s: rollback to snapshot %d: %v", n.id, m.SnapshotID, err)
+		return
+	}
+
+	// 1. Application state, as it was when the snapshot was taken.
+	n.app.RestoreState(rec.State)
+
+	// 2. Send and receive counts, so sequence numbers line up again on every channel.
+	n.recvSeq = copyMap(rec.Received)
+	n.restoreSent(rec.Sent)
+
+	// 3. Forget work from before the rollback: a snapshot in progress,
+	// and an app message that Poll had set aside.
+	n.snap = nil
+	n.pending = nil
+
+	// 4. Enter the new epoch. From now on accept drops anything older.
+	n.setEpoch(m.Epoch)
+
+	// 5. Queue the recorded in-flight messages first: they were sent before the snapshot,
+	// so they come before anything a peer sends after its own rollback. They count as
+	// the new epoch, otherwise accept would drop them.
+	n.queued = nil
+	for _, msgs := range rec.ChannelState {
+		for _, im := range msgs {
+			im.Epoch = m.Epoch
+			n.queued = append(n.queued, im)
+		}
+	}
+	// Then held messages of this epoch. Older ones are dropped; newer ones stay held.
+	var still []*Message
+	for _, hm := range n.held {
+		switch {
+		case hm.Epoch == m.Epoch:
+			n.queued = append(n.queued, hm)
+		case hm.Epoch > m.Epoch:
+			still = append(still, hm)
+		}
+	}
+	n.held = still
+
+	log.Printf("%s: rolled back to snapshot %d, now epoch %d, replaying %d messages",
+		n.id, m.SnapshotID, m.Epoch, len(n.queued))
+}
+
+// setEpoch changes the epoch under the lock, because SendMessage reads it.
+func (n *Node) setEpoch(e uint64) {
+	n.mu.Lock()
+	n.epoch = e
+	n.mu.Unlock()
+}
+
+// restoreSent sets each channel's send count back to the snapshot's value.
+// Locks n.mu, then each pc.mu, in the same order as sendState.
+func (n *Node) restoreSent(sent map[NodeID]uint64) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for p, pc := range n.out {
+		pc.mu.Lock()
+		pc.seq = sent[p]
+		pc.mu.Unlock()
 	}
 }
 

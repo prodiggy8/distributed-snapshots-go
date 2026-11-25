@@ -4,6 +4,7 @@ import (
 	"encoding/gob"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"sync"
 	"time"
@@ -48,6 +49,8 @@ type Node struct {
 	pending    *Message          // App message found by Poll, kept for the next Recv.
 	snap       *snapshotState    // Snapshot in progress; nil means none.
 	lastSnapID uint64            // Highest snapshot ID this node has started; older markers are ignored.
+	held       []*Message        // Messages from a newer epoch, kept until this node rolls back to that epoch.
+	queued     []*Message        // Handled before the inbox: after a rollback, the recorded in-flight messages, then held messages of the new epoch.
 }
 
 // peerConn is the outgoing connection to one peer. Its lock covers numbering and writing,
@@ -244,6 +247,9 @@ func (n *Node) dial(peer NodeID, pc *peerConn) error {
 func (n *Node) Recv() (NodeID, []byte, error) {
 	for {
 		m := n.next()
+		if !n.accept(m) { // Drop or hold by epoch (S3).
+			continue
+		}
 		if m.Type == MsgApp {
 			n.deliver(m)
 			return m.From, m.Payload, nil
@@ -256,20 +262,62 @@ func (n *Node) Recv() (NodeID, []byte, error) {
 // A node that only sends (like S) calls it between sends, where its state is consistent.
 func (n *Node) Poll() {
 	for n.pending == nil {
-		select {
-		case m := <-n.inbox:
-			if m.Type == MsgApp {
-				n.pending = m
-				return
+		var m *Message
+		if len(n.queued) > 0 {
+			m = n.queued[0]
+			n.queued = n.queued[1:]
+		} else {
+			select {
+			case m = <-n.inbox:
+			default:
+				return // Nothing waiting.
 			}
-			n.handleControl(m)
-		default:
+		}
+		if !n.accept(m) { // Drop or hold by epoch (S3).
+			continue
+		}
+		if m.Type == MsgApp {
+			n.pending = m // Keep it for the next Recv, so order is preserved.
 			return
 		}
+		n.handleControl(m)
 	}
 }
 
+// currentEpoch reads the epoch under the lock, because SendMessage reads it too.
+func (n *Node) currentEpoch() uint64 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.epoch
+}
+
+// accept applies the epoch rule (spec S3) to a message taken from the inbox.
+// It returns false if the message must not be handled now:
+// an older epoch means it was sent before a rollback, so it is dropped;
+// a newer epoch means this node has not rolled back yet, so it is held.
+// Rollback messages are always accepted, since they are what moves a node to the new epoch.
+func (n *Node) accept(m *Message) bool {
+	if m.Type == MsgRollback {
+		return true
+	}
+	cur := n.currentEpoch()
+	switch {
+	case m.Epoch < cur:
+		log.Printf("%s: dropping %v from old epoch (now %d)", n.id, m, cur)
+		return false
+	case m.Epoch > cur:
+		n.held = append(n.held, m)
+		return false
+	}
+	return true
+}
+
 func (n *Node) next() *Message {
+	if len(n.queued) > 0 {
+		m := n.queued[0]
+		n.queued = n.queued[1:]
+		return m
+	}
 	if n.pending != nil {
 		m := n.pending
 		n.pending = nil

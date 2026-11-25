@@ -1,62 +1,63 @@
 package messaging
 
 import (
+	"fmt"
 	"testing"
-	"time"
 )
 
-// BenchmarkSnapshotLatency measures how long it takes from the coordinator starting a snapshot
-// until the single initiator node has written its own snapshot to disk and replied "done".
-// This is the starting point for the "snapshot duration" metric in the proposal; a fuller version
-// (multiple nodes, different loads) is left for the final.
+// BenchmarkSnapshotLatency measures the time from the coordinator starting a snapshot until
+// every node has written its part and replied, for clusters of 2, 4 and 8 nodes.
+// Every node is connected to every other one, so markers grow with the square of the size.
 func BenchmarkSnapshotLatency(b *testing.B) {
+	for i, size := range []int{2, 4, 8} {
+		b.Run(fmt.Sprintf("nodes=%d", size), func(b *testing.B) {
+			benchSnapshot(b, size, 19700+i*20)
+		})
+	}
+}
+
+func benchSnapshot(b *testing.B, size, basePort int) {
 	dir := b.TempDir()
-	addrs := map[NodeID]string{
-		"coord": "localhost:19300",
-		"A":     "localhost:19301",
+	addrs := map[NodeID]string{"coord": fmt.Sprintf("localhost:%d", basePort)}
+	var ids []NodeID
+	for i := 0; i < size; i++ {
+		id := NodeID(fmt.Sprintf("N%d", i))
+		ids = append(ids, id)
+		addrs[id] = fmt.Sprintf("localhost:%d", basePort+1+i)
 	}
 	cfg := Config{CoordID: "coord", SnapshotDir: dir}
-	app := &counterApp{}
 
-	// Both nodes must start at the same time: NewNode retries connecting to the peer
-	// for up to 10 seconds, so starting them one after the other would fail.
-	type result struct {
-		n   *Node
-		err error
-	}
-	aCh := make(chan result)
-	go func() {
-		n, err := NewNode("A", addrs["A"], addrs, app, cfg)
-		aCh <- result{n, err}
-	}()
-	coord, err := NewNode("coord", addrs["coord"], addrs, nil, Config{})
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer coord.Close() // Go runs a benchmark function several times; free the ports for the next run.
-	r := <-aCh
-	if r.err != nil {
-		b.Fatal(r.err)
-	}
-	a := r.n
-	defer a.Close()
-
-	// A only handles control messages (snapshot start) inside Recv/Poll, so it needs a goroutine calling Recv.
-	go func() {
-		for {
-			a.Recv()
+	nodes := map[NodeID]*Node{}
+	for id := range addrs {
+		var app App
+		if id != "coord" {
+			app = &counterApp{}
 		}
-	}()
-
-	b.ResetTimer() // Connection setup time is not measured; timing starts here.
-	var total time.Duration
-	for i := 0; i < b.N; i++ {
-		start := time.Now()
-		if err := coord.SendMessage(NewSnapshotStart("coord", "A", uint64(i+1))); err != nil {
+		n, err := NewNode(id, addrs[id], addrs, app, cfg)
+		if err != nil {
 			b.Fatal(err)
 		}
-		coord.RecvMessage() // Wait for this node's SnapshotDone.
-		total += time.Since(start)
+		defer n.Close()
+		nodes[id] = n
 	}
-	b.ReportMetric(float64(total.Microseconds())/float64(b.N), "us/snapshot")
+	// Each node handles control messages only inside Recv.
+	for _, id := range ids {
+		go func(n *Node) {
+			for {
+				n.Recv()
+			}
+		}(nodes[id])
+	}
+
+	coord := nodes["coord"]
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		coord.SendMessage(NewSnapshotStart("coord", ids[0], uint64(i+1)))
+		for done := 0; done < size; { // Wait for every node's SnapshotDone.
+			if m := coord.RecvMessage(); m.Type == MsgSnapshotDone && m.SnapshotID == uint64(i+1) {
+				done++
+			}
+		}
+	}
+	b.ReportMetric(float64(b.Elapsed().Microseconds())/float64(b.N), "us/snapshot")
 }
