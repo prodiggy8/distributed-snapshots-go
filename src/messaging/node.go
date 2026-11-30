@@ -1,11 +1,13 @@
 package messaging
 
 import (
+	"encoding/binary"
 	"encoding/gob"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -50,6 +52,7 @@ type Node struct {
 	snap       *snapshotState    // Snapshot in progress; nil means none.
 	lastSnapID uint64            // Highest snapshot ID this node has started; older markers are ignored.
 	held       []*Message        // Messages from a newer epoch, kept until this node rolls back to that epoch.
+	restarted  bool              // Started with snapshots on disk: its state is lost, so it skips snapshots until rolled back.
 	queued     []*Message        // Handled before the inbox: after a rollback, the recorded in-flight messages, then held messages of the new epoch.
 }
 
@@ -89,6 +92,9 @@ func NewNode(id NodeID, addr string, peers map[NodeID]string, app App, cfg Confi
 	if err := n.listen(); err != nil {
 		return nil, err
 	}
+	if old, _ := filepath.Glob(filepath.Join(cfg.SnapshotDir, "snap-*")); len(old) > 0 {
+		n.restarted = true
+	}
 	if cfg.CoordID != "" && cfg.HeartbeatInterval > 0 {
 		go n.heartbeats()
 	}
@@ -96,9 +102,14 @@ func NewNode(id NodeID, addr string, peers map[NodeID]string, app App, cfg Confi
 }
 
 // heartbeats runs for the node's lifetime. A failed send is fine: the coordinator notices the silence.
+// Each heartbeat carries the process start time, so the coordinator also notices a restart
+// that was faster than the heartbeat timeout.
 func (n *Node) heartbeats() {
-	for range time.Tick(n.cfg.HeartbeatInterval) {
-		n.SendMessage(NewHeartbeat(n.id, n.cfg.CoordID))
+	started := binary.BigEndian.AppendUint64(nil, uint64(time.Now().UnixNano()))
+	for t := time.NewTicker(n.cfg.HeartbeatInterval); ; <-t.C { // the first one right away
+		hb := NewHeartbeat(n.id, n.cfg.CoordID)
+		hb.Payload = started
+		n.SendMessage(hb)
 	}
 }
 
