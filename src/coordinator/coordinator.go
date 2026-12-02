@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -20,7 +21,7 @@ type Config struct {
 	ID                messaging.NodeID
 	Dir               string
 	Nodes             []messaging.NodeID
-	Initiator         messaging.NodeID
+	Initiator         messaging.NodeID // we'll tell THIS node to start snapshots
 	SnapshotInterval  time.Duration
 	SnapshotTimeout   time.Duration
 	HeartbeatInterval time.Duration // also the check period
@@ -30,8 +31,11 @@ type Config struct {
 // State is saved to disk before the coordinator acts on it.
 type State struct {
 	Epoch          uint64
-	LatestComplete uint64 // writing this is the completion record (S2)
-	LastStarted    uint64 // so ids never repeat across restarts
+	LatestComplete uint64
+	LastStarted    uint64 // highest snapshot ever started, so to not repeat ids
+	// each node's process start time, so a restarted coordinator still notices
+	// a node that restarted while it was down. a new one is saved with the rollback
+	Started map[messaging.NodeID]uint64
 }
 
 type coord struct {
@@ -62,6 +66,7 @@ func Run(node *messaging.Node, cfg Config) {
 	c := &coord{cfg: cfg, node: node, st: st, lastSeen: map[messaging.NodeID]time.Time{},
 		crashed: map[messaging.NodeID]bool{}, started: map[messaging.NodeID]uint64{},
 		epochOf: map[messaging.NodeID]uint64{}, lastSnapAt: now}
+	maps.Copy(c.started, st.Started)
 	node.SetEpoch(st.Epoch) // so our messages carry the current epoch
 	for _, id := range cfg.Nodes {
 		c.lastSeen[id] = now // a full timeout to send the first heartbeat
@@ -96,15 +101,23 @@ func (c *coord) onHeartbeat(m *messaging.Message) {
 		delete(c.crashed, m.From)
 		log.Printf("recovered %s", m.From)
 	}
+	// if the heartbeat carries a start time, check it against the last one we saw
 	if len(m.Payload) == 8 {
 		start := binary.BigEndian.Uint64(m.Payload)
-		if old, ok := c.started[m.From]; ok && old != start {
-			// restarted faster than the timeout: its state is gone all the same
+		old, known := c.started[m.From]
+		if known && old != start {
+			// restarted faster than the timeout, or while we were down: its state is gone all the same
 			log.Printf("restart %s", m.From)
 			c.needRoll = true
+			// rollback UNDOES snapshot
 			c.abandon()
 		}
 		c.started[m.From] = start
+		if !known { // first time we see this node: save it so a restart is noticed later
+			st := c.st
+			st.Started = maps.Clone(c.started)
+			c.save(st)
+		}
 	}
 }
 
@@ -113,6 +126,7 @@ func (c *coord) onDone(m *messaging.Message) {
 		return // abandoned snapshot or old epoch
 	}
 	c.done[m.From] = true
+	// wait until every node is done
 	if len(c.done) < len(c.cfg.Nodes) {
 		return
 	}
@@ -127,6 +141,7 @@ func (c *coord) onDone(m *messaging.Message) {
 // a node that stops at t is caught at the first tick after t+timeout,
 // i.e. within timeout + one interval (S5).
 func (c *coord) tick(now time.Time) {
+	// check for crashed nodes with timeout and abandon the snapshot if any
 	for _, id := range c.cfg.Nodes {
 		if !c.crashed[id] && now.Sub(c.lastSeen[id]) > c.cfg.HeartbeatTimeout {
 			c.crashed[id] = true
@@ -135,6 +150,7 @@ func (c *coord) tick(now time.Time) {
 			c.abandon()
 		}
 	}
+	// snapshot taking long
 	if c.snap != 0 && now.Sub(c.snapStart) > c.cfg.SnapshotTimeout {
 		c.abandon()
 	}
@@ -144,6 +160,7 @@ func (c *coord) tick(now time.Time) {
 	if c.needRoll {
 		c.rollback()
 	}
+	// if any condition below, don't start snapshot
 	if c.rollForward() || len(c.epochOf) < len(c.cfg.Nodes) ||
 		c.snap != 0 || now.Sub(c.lastSnapAt) < c.cfg.SnapshotInterval {
 		return
@@ -166,6 +183,7 @@ func (c *coord) tick(now time.Time) {
 func (c *coord) rollback() {
 	st := c.st
 	st.Epoch++
+	st.Started = maps.Clone(c.started) // the restarts this rollback handles
 	if !c.save(st) {
 		return
 	}

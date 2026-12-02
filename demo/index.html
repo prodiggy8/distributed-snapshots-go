@@ -1,49 +1,29 @@
 <!doctype html>
-<meta charset="utf-8">
 <title>P3 demo</title>
 <style>
-  body { font: 15px system-ui, sans-serif; max-width: 860px; margin: 24px auto; padding: 0 16px; background: #fafafa; color: #222; }
-  h1 { font-size: 20px; display: flex; justify-content: space-between; }
-  .nodes { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
-  .node { background: #fff; border: 2px solid #ccc; border-radius: 8px; padding: 10px; text-align: center; }
-  .node b { font-size: 20px; display: block; }
-  .running { border-color: #2a9d4b; } .paused { border-color: #e0a100; } .killed { border-color: #d33; background: #fff2f2; }
-  .seen { font-size: 13px; color: #666; margin: 4px 0 8px; }
-  button { margin: 2px; padding: 4px 10px; cursor: pointer; }
-  .result { margin: 16px 0; font-size: 17px; }
-  .ok { color: #2a9d4b; } .bad { color: #d33; }
-  pre { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 10px; font-size: 13px; min-height: 240px; }
+  body { font-family: sans-serif; margin: 30px; }
+  td { padding: 4px 12px; }
+  .killed { color: red; }
 </style>
-<h1><span>P3 demo: payment pipeline</span><span id="top"></span></h1>
-<div class="nodes" id="nodes"></div>
-<div class="result" id="result"></div>
-<button onclick="post('/reset')">restart the demo</button>
-<h3>coordinator log</h3>
-<pre id="events"></pre>
+<h2>P3 demo: payment pipeline</h2>
+<table id="procs"></table>
+<p>Coordinator state: <b id="state"></b></p>
+<p id="result"></p>
+<button onclick="post('/new')">new run</button>
+<h3>Coordinator log</h3>
+<pre id="log"></pre>
 <script>
-const names = { S: "source", F1: "fraud checker 1", F2: "fraud checker 2", L: "ledger", coord: "coordinator" };
-const post = path => fetch(path, { method: "POST" }).then(refresh);
-const act = (op, id) => post(`/act?op=${op}&id=${id}`);
-
-function button(op, id) { return `<button onclick="act('${op}','${id}')">${op}</button>`; }
+function post(path) { fetch(path, { method: "POST" }).then(refresh); }
 
 function refresh() {
-  return fetch("/state").then(r => r.json()).then(s => {
-    document.getElementById("top").textContent = `epoch ${s.epoch} · latest snapshot ${s.snapshot}`;
-    document.getElementById("nodes").innerHTML = Object.keys(names).map(id => {
-      const p = s.procs[id];
-      const buttons = p === "killed" ? button("run", id)
-        : p === "paused" ? button("resume", id) + button("kill", id)
-        : button("kill", id) + (id === "coord" ? "" : button("pause", id));
-      const seen = id in s.seen ? `coordinator: ${s.seen[id]}` : "&nbsp;";
-      return `<div class="node ${p}"><b>${id}</b>${names[id]}<div class="seen">${p} · ${seen}</div>${buttons}</div>`;
-    }).join("");
-    document.getElementById("result").innerHTML = !s.done
-      ? `ledger: ${s.txns.toLocaleString()} transactions in progress…`
-      : s.match ? `<span class="ok">✓ ledger matches a failure-free run</span>`
-      : `<span class="bad">✗ ledger differs from a failure-free run</span>`;
-    document.getElementById("events").textContent =
-      s.events.map(e => `${e.at.toFixed(2).padStart(7)}s  ${e.text}`).join("\n");
+  fetch("/status").then(r => r.json()).then(s => {
+    procs.innerHTML = Object.entries(s.procs).map(([id, st]) =>
+      `<tr><td><b>${id}</b></td><td class="${st}">${st}</td>
+       <td><button onclick="post('/kill/${id}')">kill</button>
+       <button onclick="post('/run/${id}')">restart</button></td></tr>`).join("");
+    state.textContent = s.state;
+    result.textContent = s.result ? `Done. Ledger saved to ${s.result}` : "Running...";
+    log.textContent = s.log.join("\n");
   });
 }
 refresh();

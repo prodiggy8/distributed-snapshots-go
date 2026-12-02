@@ -256,6 +256,21 @@ func TestKillCoordinator(t *testing.T) {
 	checkRun(t, c, true)
 }
 
+// a node restarts while the coordinator is down: the restarted coordinator must
+// notice it from the saved start time and roll every node back, not just that one
+func TestRestartWhileCoordinatorDown(t *testing.T) {
+	c := Start(t, config(200000), nil)
+	c.WaitComplete(2, 10*time.Second)
+	c.Kill(pipeline.CoordID)
+	c.Kill(pipeline.Fraud2)
+	c.Run(pipeline.Fraud2)
+	start := time.Now()
+	c.Run(pipeline.CoordID)
+	c.WaitLog("restart F2", start, 5*time.Second)
+	c.WaitLog("rollback complete", start, 10*time.Second)
+	checkRun(t, c, true)
+}
+
 // TestDemo kills a fraud checker and narrates the crash, the rollback and the
 // final ledger from the coordinator's log. run with go test -run Demo -v
 func TestDemo(t *testing.T) {

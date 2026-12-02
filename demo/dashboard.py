@@ -1,158 +1,100 @@
 #!/usr/bin/env python3
-# python3 demo/dashboard.py [transactions], then open http://localhost:8000.
-# runs the cluster as separate processes and lets you kill, pause and restart
-# them from the browser; state comes from the coordinator's log and state.json.
-import json, os, signal, socket, subprocess, sys, tempfile, threading, time
-from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+# python3 demo/dashboard.py, then open http://localhost:8000.
+# each run saves the final ledger to demo/results/run-<time>.json.
+import json, os, socket, subprocess, tempfile, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(HERE, "..", "src")
-NODES = ["S", "F1", "F2", "L"]
-ALL = NODES + ["coord"]
-MS = 1_000_000  # time.Duration is in nanoseconds
-TXNS = int(sys.argv[1]) if len(sys.argv) > 1 else 20_000_000  # about a minute
+IDS = ["coord", "S", "F1", "F2", "L"]
+MS = 1_000_000  # durations are in nanoseconds
+BIN = os.path.join(tempfile.mkdtemp(), "p3")
+subprocess.run(["go", "build", "-o", BIN, "./cmd/p3"], cwd=os.path.join(HERE, "../src"), check=True)
 
-BIN = os.path.join(tempfile.mkdtemp(prefix="p3-demo-"), "p3")
-subprocess.run(["go", "build", "-o", BIN, "./cmd/p3"], cwd=SRC, check=True)
-
-lock = threading.Lock()
-procs, paused = {}, set()
-run = {}  # dir, config path, start time, expected ledger
+procs = {}
+run = {}  # dir, cfg, result
 
 
-def free_ports(n):
-    socks = [socket.socket() for _ in range(n)]  # held together so none repeats
-    for s in socks:
-        s.bind(("127.0.0.1", 0))
-    ports = [s.getsockname()[1] for s in socks]
-    for s in socks:
-        s.close()
-    return ports
-
-
-def start_proc(id):
+def start(id):
     log = open(os.path.join(run["dir"], id + ".log"), "a")
     procs[id] = subprocess.Popen([BIN, "-id", id, "-config", run["cfg"]], stdout=log, stderr=log)
-    paused.discard(id)
 
 
-def stop_all():
+def new_run():
     for p in procs.values():
         p.kill()
-        p.wait()
-    procs.clear()
-
-
-def start_cluster():
-    stop_all()
-    d = tempfile.mkdtemp(prefix="p3-run-")
+    d = tempfile.mkdtemp()
+    ports = []
+    for _ in IDS:
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        ports.append(s.getsockname()[1])
+        s.close()
     cfg = {
         "Dir": d,
-        "Addrs": {id: f"127.0.0.1:{p}" for id, p in zip(ALL, free_ports(len(ALL)))},
-        "Params": {"Seed": 1, "NumTxns": TXNS, "Accounts": 40, "Window": 20, "Threshold": 2},
-        "SnapshotInterval": 1000 * MS,
-        "SnapshotTimeout": 3000 * MS,
-        "HeartbeatInterval": 100 * MS,
-        "HeartbeatTimeout": 500 * MS,
+        "Addrs": {id: f"127.0.0.1:{p}" for id, p in zip(IDS, ports)},
+        "Params": {"Seed": 1, "NumTxns": 8_000_000, "Accounts": 40, "Window": 20, "Threshold": 2},
+        "SnapshotInterval": 1000 * MS, "SnapshotTimeout": 3000 * MS,
+        "HeartbeatInterval": 100 * MS, "HeartbeatTimeout": 500 * MS,
     }
-    path = os.path.join(d, "cluster.json")
-    with open(path, "w") as f:
+    run.update(dir=d, cfg=os.path.join(d, "cluster.json"), result=None)
+    with open(run["cfg"], "w") as f:
         json.dump(cfg, f)
-    out = subprocess.run([BIN, "-expected", "-config", path], capture_output=True, check=True).stdout
-    run.update(dir=d, cfg=path, start=time.time(), expected=json.loads(out))
-    for id in ALL:
-        start_proc(id)
+    for id in IDS:
+        start(id)
 
 
-def act(op, id):
-    p = procs[id]
-    if op == "kill" and p.poll() is None:
-        p.kill()  # a crash: works on paused processes too
-        p.wait()
-    elif op == "run" and p.poll() is not None:
-        start_proc(id)
-    elif op == "pause" and p.poll() is None:
-        p.send_signal(signal.SIGSTOP)
-        paused.add(id)
-    elif op == "resume" and id in paused:
-        p.send_signal(signal.SIGCONT)
-        paused.discard(id)
-
-
-def read(path, default):
-    try:
-        with open(os.path.join(run["dir"], path)) as f:
-            return json.load(f) if path.endswith(".json") else f.read()
-    except (OSError, ValueError):
-        return default
-
-
-def state():
-    events, seen = [], {id: "up" for id in NODES}
-    for line in read("coord.log", "").splitlines():
+def status():
+    def read(path):
         try:
-            at = datetime.strptime(line[:26], "%Y/%m/%d %H:%M:%S.%f").timestamp()
-        except ValueError:
-            continue
-        text = line[27:]
-        events.append({"at": round(at - run["start"], 2), "text": text})
-        word, _, id = text.partition(" ")
-        if word in ("crash", "recovered") and id in seen:
-            seen[id] = "crashed" if word == "crash" else "up"
-    st = read("coord/state.json", {})
-    ledger = read("L/ledger.json", None)
-    procs_state = {}
-    for id, p in procs.items():
-        procs_state[id] = "killed" if p.poll() is not None else "paused" if id in paused else "running"
+            with open(os.path.join(run["dir"], path)) as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    ledger = read("L/ledger.json")
+    if ledger and not run["result"]:  # first time it's done: save a readable copy
+        os.makedirs(os.path.join(HERE, "results"), exist_ok=True)
+        run["result"] = f"demo/results/run-{time.strftime('%H%M%S')}.json"
+        with open(os.path.join(HERE, "..", run["result"]), "w") as f:
+            json.dump(json.loads(ledger), f, indent=2)
     return {
-        "epoch": st.get("Epoch", 0),
-        "snapshot": st.get("LatestComplete", 0),
-        "procs": procs_state,
-        "seen": seen,
-        "events": events[-14:],
-        "txns": TXNS,
-        "done": ledger is not None,
-        "match": ledger == run["expected"],
+        "procs": {id: "running" if p.poll() is None else "killed" for id, p in procs.items()},
+        "state": read("coord/state.json"),
+        "log": read("coord.log").splitlines()[-15:],
+        "result": run["result"],
     }
 
 
 class Handler(BaseHTTPRequestHandler):
-    def reply(self, body, kind):
+    def do_GET(self):
+        if self.path == "/status":
+            body, kind = json.dumps(status()).encode(), "application/json"
+        else:
+            body, kind = open(os.path.join(HERE, "index.html"), "rb").read(), "text/html"
         self.send_response(200)
         self.send_header("Content-Type", kind)
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self):
-        if self.path == "/state":
-            with lock:
-                self.reply(json.dumps(state()).encode(), "application/json")
-        else:
-            with open(os.path.join(HERE, "index.html"), "rb") as f:
-                self.reply(f.read(), "text/html")
-
-    def do_POST(self):
-        q = parse_qs(urlparse(self.path).query)
-        with lock:
-            if self.path.startswith("/reset"):
-                start_cluster()
-            else:
-                act(q["op"][0], q["id"][0])
-        self.reply(b"ok", "text/plain")
+    def do_POST(self):  # /new, /kill/<id> or /run/<id>
+        _, op, *id = self.path.split("/")
+        if op == "new":
+            new_run()
+        elif op == "kill":
+            procs[id[0]].kill()
+        elif op == "run" and procs[id[0]].poll() is not None:
+            start(id[0])
+        self.send_response(200)
+        self.end_headers()
 
     def log_message(self, *args):
         pass
 
 
-if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit())  # so the finally below runs
-    start_cluster()
-    print("open http://localhost:8000")
-    try:
-        ThreadingHTTPServer(("127.0.0.1", 8000), Handler).serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        stop_all()
+new_run()
+print("open http://localhost:8000")
+try:
+    HTTPServer(("127.0.0.1", 8000), Handler).serve_forever()
+finally:
+    for p in procs.values():
+        p.kill()

@@ -271,6 +271,8 @@ func (n *Node) Recv() (NodeID, []byte, error) {
 
 // Poll does not block: it handles control messages that have already arrived and returns.
 // A node that only sends (like S) calls it between sends, where its state is consistent.
+// Since S doesn't receive, Recv would block forever! That's the only reason why this exists.
+// It's a hack.
 func (n *Node) Poll() {
 	for n.pending == nil {
 		var m *Message
@@ -288,6 +290,8 @@ func (n *Node) Poll() {
 			continue
 		}
 		if m.Type == MsgApp {
+			// This should NEVER happen in our demo
+			// Dead code - safe to delete
 			n.pending = m // Keep it for the next Recv, so order is preserved.
 			return
 		}

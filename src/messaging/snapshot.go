@@ -175,6 +175,8 @@ func (n *Node) saveAndSendMarkers(id uint64, from NodeID) {
 		}
 	}
 
+	// This is when app has one peer (who started pipeline)
+	// Otherwise we never end the snapshot
 	if s.waiting == 0 {
 		n.finishSnapshot()
 	}
