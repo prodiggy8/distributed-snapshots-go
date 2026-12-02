@@ -32,7 +32,7 @@ type Params struct {
 	Seed      int64
 	NumTxns   uint64
 	Accounts  uint32
-	Window    int // k in the proposal
+	Window    int // how many transations a checker remembers
 	Threshold int
 }
 
@@ -45,10 +45,16 @@ type Txn struct {
 
 // GenTxn depends only on (seed, i), so the source's state is just i.
 func GenTxn(p Params, i uint64) Txn {
+	// pseudo random but deterministic
+	// if using random, we can't "go back" to a previous transaction after rollback
+	// i by golden ration (walk around circle of 2^64) evenly (not only differ in lower bits)
+	// splitmix64 stirs bits
 	r := splitmix64(uint64(p.Seed) ^ (i * 0x9E3779B97F4A7C15))
+	// amount needs to be much less
 	return Txn{ID: i, Account: uint32(r % uint64(p.Accounts)), Amount: int64((r>>32)%100000) + 1}
 }
 
+// bit mixer from Java SplittableRandom
 func splitmix64(x uint64) uint64 {
 	x += 0x9E3779B97F4A7C15
 	x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
@@ -56,6 +62,7 @@ func splitmix64(x uint64) uint64 {
 	return x ^ (x >> 31)
 }
 
+// which checker to send txn?
 func checkerFor(t Txn) messaging.NodeID {
 	if t.Account%2 == 0 {
 		return Fraud1
@@ -64,6 +71,7 @@ func checkerFor(t Txn) messaging.NodeID {
 }
 
 // txns use fixed-size binary: gob per message is ~5x slower and backs up the pipeline
+// just write each field in order as bytes
 func encodeTxn(t Txn) []byte {
 	b, _ := binary.Append(nil, binary.BigEndian, t)
 	return b
@@ -76,8 +84,9 @@ func decodeTxn(b []byte) (t Txn) {
 	return t
 }
 
-// state gives a role GetState/RestoreState for any gob-encodable state.
-// both run inside Recv/Poll on the role's own goroutine, so no lock is needed.
+// all three apps (source, checker, ledger) use it, so it's here instead of each app.
+// all it does is encode/decode the state to/from bytes, so it can be written to disk or sent over the network.
+// the state still depends on the app
 type state[T any] struct{ s T }
 
 func (a *state[T]) GetState() []byte {
@@ -101,6 +110,7 @@ func (a *state[T]) RestoreState(b []byte) {
 
 type App interface {
 	messaging.App
+	// this is the main loop of the app
 	Run(node *messaging.Node) error
 }
 
@@ -115,6 +125,8 @@ func NewApp(id messaging.NodeID, p Params, dir string) App {
 	return &checker{p: p}
 }
 
+// SOURCE - sends transactions to checker
+
 type source struct {
 	state[uint64] // next txn to send
 	p             Params
@@ -124,6 +136,8 @@ type source struct {
 // it keeps polling after the last txn, since a rollback can move next back.
 func (s *source) Run(node *messaging.Node) error {
 	for {
+		// Go quirk: state has no name just type, so we call s.s directly
+		// s in this case is uint64
 		if s.s < s.p.NumTxns {
 			t := GenTxn(s.p, s.s)
 			send(node, checkerFor(t), t)
@@ -131,6 +145,7 @@ func (s *source) Run(node *messaging.Node) error {
 		} else {
 			time.Sleep(10 * time.Millisecond)
 		}
+		// hack: S doesn't receive, so we need to poll to handle control messages
 		node.Poll()
 	}
 }
@@ -145,6 +160,7 @@ func send(node *messaging.Node, to messaging.NodeID, t Txn) {
 
 // checker flags an account seen more than Threshold times in its last Window txns.
 type checker struct {
+	// s (generic T) becomes array of int
 	state[[]uint32] // accounts of the last txns, oldest first
 	p               Params
 }
@@ -178,14 +194,14 @@ func (c *checker) Run(node *messaging.Node) error {
 
 type LedgerState struct {
 	Balances map[uint32]int64
-	Applied  uint64
+	Applied  uint64 // transactions applied to balances
 	Flagged  uint64
 }
 
 type ledger struct {
 	state[LedgerState]
 	p   Params
-	out string
+	out string // path of ledger's result
 }
 
 func (l *ledger) apply(t Txn) {
@@ -209,13 +225,15 @@ func (l *ledger) Run(node *messaging.Node) error {
 		}
 		l.apply(decodeTxn(b))
 		if l.s.Applied+l.s.Flagged == l.p.NumTxns {
+			// we're done!
 			l.writeResult()
 		}
 	}
 }
 
-// RestoreState also syncs the result file, so it never shows a result from
-// before a rollback.
+// dead code ahead
+// only case we would need 238 is if ledger restarts after done (block because no new txns)
+// but if that happened then the result is already there
 func (l *ledger) RestoreState(b []byte) {
 	l.state.RestoreState(b)
 	l.writeResult()
@@ -233,8 +251,7 @@ func (l *ledger) writeResult() {
 	}
 }
 
-// Expected is the ledger of a failure-free run (S4). it's unique: each
-// checker sees its txns in source order and balances are sums.
+// Run entire pipeline in a loop (no network or anything else)
 func Expected(p Params) LedgerState {
 	cs := map[messaging.NodeID]*checker{Fraud1: {p: p}, Fraud2: {p: p}}
 	l := &ledger{p: p}
@@ -249,8 +266,9 @@ func Expected(p Params) LedgerState {
 // Config is the whole cluster's config: one json file read by every process
 // (p3 -id X) and written by the harness.
 type Config struct {
-	Dir    string                                           // each process uses Dir/<id>
-	Addrs  map[messaging.NodeID]string                      // listen address of every process
+	Dir   string                      // each process uses Dir/<id>
+	Addrs map[messaging.NodeID]string // listen address of every process
+	// this is a proxy to delay the traffic between two processes, so the harness can simulate network partitions
 	Via    map[messaging.NodeID]map[messaging.NodeID]string // Via[a][b]: address a dials for b (a proxy)
 	Params Params
 

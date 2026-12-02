@@ -1,0 +1,31 @@
+<!doctype html>
+<title>P3 demo</title>
+<style>
+  body { font-family: sans-serif; margin: 30px; }
+  td { padding: 4px 12px; }
+  .killed { color: red; }
+</style>
+<h2>P3 demo: payment pipeline</h2>
+<table id="procs"></table>
+<p>Coordinator state: <b id="state"></b></p>
+<p id="result"></p>
+<button onclick="post('/new')">new run</button>
+<h3>Coordinator log</h3>
+<pre id="log"></pre>
+<script>
+function post(path) { fetch(path, { method: "POST" }).then(refresh); }
+
+function refresh() {
+  fetch("/status").then(r => r.json()).then(s => {
+    procs.innerHTML = Object.entries(s.procs).map(([id, st]) =>
+      `<tr><td><b>${id}</b></td><td class="${st}">${st}</td>
+       <td><button onclick="post('/kill/${id}')">kill</button>
+       <button onclick="post('/run/${id}')">restart</button></td></tr>`).join("");
+    state.textContent = s.state;
+    result.textContent = s.result ? `Done. Ledger saved to ${s.result}` : "Running...";
+    log.textContent = s.log.join("\n");
+  });
+}
+refresh();
+setInterval(refresh, 500);
+</script>
