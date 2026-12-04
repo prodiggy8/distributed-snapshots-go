@@ -1,4 +1,4 @@
-// package harness runs the cluster as separate processes and injects faults:
+// Package harness runs the cluster as separate processes and injects faults:
 // kill, pause, restart, and delay on links that go through a proxy.
 package harness
 
@@ -216,10 +216,8 @@ func (c *Cluster) Snapshot(id uint64) map[messaging.NodeID]*messaging.SnapshotRe
 	return snaps
 }
 
-// CheckS1: for every channel i->j, each message i sent before its snapshot was
-// received by j before j's snapshot or is in j's channel state, never both.
-// with fifo channels: Received_j[i] <= Sent_i[j], and the channel state is
-// exactly seqs Received_j[i]+1 .. Sent_i[j].
+// CheckS1 checks every channel i->j is consistent: Received_j[i] <= Sent_i[j],
+// and the channel state is exactly seqs Received_j[i]+1 .. Sent_i[j].
 func CheckS1(snaps map[messaging.NodeID]*messaging.SnapshotRecord) error {
 	for i, si := range snaps {
 		for j, sj := range snaps {

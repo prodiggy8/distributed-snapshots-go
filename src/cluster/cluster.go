@@ -1,7 +1,5 @@
-// Package cluster is the config every process shares: one cluster.json, written
-// by the harness or the demo and read by p3 at startup. It is separate from
-// pipeline because it describes where processes run and how fast the protocol
-// moves, not what the app does; the binary, the harness and the demo all use it.
+// Package cluster is the config every process reads from cluster.json: where
+// processes run and the protocol timings, apart from what the app does.
 package cluster
 
 import (
@@ -11,13 +9,11 @@ import (
 	"p3/pipeline"
 )
 
-// Config is the whole cluster's config: one json file read by every process
-// (p3 -id X) and written by the harness.
+// Config is the cluster.json written by the harness or the demo.
 type Config struct {
-	Dir   string                      // each process uses Dir/<id>
-	Addrs map[messaging.NodeID]string // listen address of every process
-	// this is a proxy to delay the traffic between two processes, so the harness can simulate network partitions
-	Via    map[messaging.NodeID]map[messaging.NodeID]string // Via[a][b]: address a dials for b (a proxy)
+	Dir    string                                           // each process uses Dir/<id>
+	Addrs  map[messaging.NodeID]string                      // listen address of every process
+	Via    map[messaging.NodeID]map[messaging.NodeID]string // Via[a][b]: delay proxy a dials for b
 	Params pipeline.Params
 
 	SnapshotInterval  time.Duration

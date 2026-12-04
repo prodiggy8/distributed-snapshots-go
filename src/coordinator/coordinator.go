@@ -1,7 +1,5 @@
-// package coordinator starts snapshots, records completions, detects crashes
-// and restarts from heartbeats, and rolls every node back to the latest
-// complete snapshot. it logs one line per event ("crash F2", "snapshot 3
-// complete", "rollback complete, epoch 2"), which the harness reads.
+// Package coordinator starts snapshots, detects crashes and restarts, and rolls
+// every node back to the latest complete snapshot. The harness reads its log.
 package coordinator
 
 import (
@@ -21,21 +19,18 @@ type Config struct {
 	ID                messaging.NodeID
 	Dir               string
 	Nodes             []messaging.NodeID
-	Initiator         messaging.NodeID // we'll tell THIS node to start snapshots
+	Initiator         messaging.NodeID // we'll tell this node to start snapshot on schedule
 	SnapshotInterval  time.Duration
 	SnapshotTimeout   time.Duration
-	HeartbeatInterval time.Duration // also the check period
+	HeartbeatInterval time.Duration
 	HeartbeatTimeout  time.Duration
 }
 
-// State is saved to disk before the coordinator acts on it.
 type State struct {
 	Epoch          uint64
 	LatestComplete uint64
-	LastStarted    uint64 // highest snapshot ever started, so to not repeat ids
-	// each node's process start time, so a restarted coordinator still notices
-	// a node that restarted while it was down. a new one is saved with the rollback
-	Started map[messaging.NodeID]uint64
+	LastStarted    uint64                      // highest snapshot ever started, so to not repeat ids
+	Started        map[messaging.NodeID]uint64 // otherwise blind to crashes while coordinator is down
 }
 
 type coord struct {
@@ -50,7 +45,7 @@ type coord struct {
 	epochOf    map[messaging.NodeID]uint64 // epoch from heartbeats
 	needRoll   bool                        // a crash or restart since the last rollback
 	rolling    bool                        // some node hasn't reached the current epoch yet
-	snap       uint64                      // in-progress snapshot, 0 if none
+	snap       uint64                      // in-progress snapshot id, 0 if none
 	snapStart  time.Time
 	done       map[messaging.NodeID]bool
 	lastSnapAt time.Time
@@ -101,7 +96,7 @@ func (c *coord) onHeartbeat(m *messaging.Message) {
 		delete(c.crashed, m.From)
 		log.Printf("recovered %s", m.From)
 	}
-	// if the heartbeat carries a start time, check it against the last one we saw
+
 	if len(m.Payload) == 8 {
 		start := binary.BigEndian.Uint64(m.Payload)
 		old, known := c.started[m.From]
@@ -109,11 +104,12 @@ func (c *coord) onHeartbeat(m *messaging.Message) {
 			// restarted faster than the timeout, or while we were down: its state is gone all the same
 			log.Printf("restart %s", m.From)
 			c.needRoll = true
-			// rollback UNDOES snapshot
+
+			// rollback stops snapshot in progress
 			c.abandon()
 		}
 		c.started[m.From] = start
-		if !known { // first time we see this node: save it so a restart is noticed later
+		if !known {
 			st := c.st
 			st.Started = maps.Clone(c.started)
 			c.save(st)
@@ -138,10 +134,9 @@ func (c *coord) onDone(m *messaging.Message) {
 	}
 }
 
-// a node that stops at t is caught at the first tick after t+timeout,
-// i.e. within timeout + one interval (S5).
+// tick detects crashes, rolls back and starts snapshots. A node that stops
+// is caught within timeout plus one interval.
 func (c *coord) tick(now time.Time) {
-	// check for crashed nodes with timeout and abandon the snapshot if any
 	for _, id := range c.cfg.Nodes {
 		if !c.crashed[id] && now.Sub(c.lastSeen[id]) > c.cfg.HeartbeatTimeout {
 			c.crashed[id] = true
@@ -150,7 +145,6 @@ func (c *coord) tick(now time.Time) {
 			c.abandon()
 		}
 	}
-	// snapshot taking long
 	if c.snap != 0 && now.Sub(c.snapStart) > c.cfg.SnapshotTimeout {
 		c.abandon()
 	}
@@ -177,9 +171,8 @@ func (c *coord) tick(now time.Time) {
 	go c.node.SendMessage(messaging.NewSnapshotStart(c.cfg.ID, c.cfg.Initiator, id))
 }
 
-// rollback moves to a new epoch (saved first) whose target is the latest
-// complete snapshot. no snapshot completes during a rollback, so the target
-// can't change under it (S2).
+// rollback moves to a new epoch, saved first, targeting the latest complete
+// snapshot, which can't change since no snapshot completes during a rollback.
 func (c *coord) rollback() {
 	st := c.st
 	st.Epoch++
@@ -193,8 +186,8 @@ func (c *coord) rollback() {
 	log.Printf("rollback to snapshot %d, epoch %d", st.LatestComplete, st.Epoch)
 }
 
-// rollForward resends the rollback to every node whose heartbeat shows an older
-// epoch (a restarted coordinator does this too) and reports whether any is left.
+// rollForward resends the rollback to nodes behind in epoch and reports
+// whether any is left.
 func (c *coord) rollForward() bool {
 	behind := false
 	for id, e := range c.epochOf {
