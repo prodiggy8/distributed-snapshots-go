@@ -48,7 +48,6 @@ type Node struct {
 
 	// The fields below are used only by the app goroutine (the one that calls Send/Recv/Poll), so they need no lock.
 	recvSeq    map[NodeID]uint64 // Number of app messages on peer -> me delivered to the app (recorded at save time).
-	pending    *Message          // App message found by Poll, kept for the next Recv.
 	snap       *snapshotState    // Snapshot in progress; nil means none.
 	lastSnapID uint64            // Highest snapshot ID this node has started; older markers are ignored.
 	held       []*Message        // Messages from a newer epoch, kept until this node rolls back to that epoch.
@@ -271,8 +270,9 @@ func (n *Node) Recv() (NodeID, []byte) {
 
 // Poll does not block: it handles control messages that have already arrived and returns.
 // A node that only sends calls it between sends, because Recv would block forever.
+// It is only for such nodes: an app message here has nowhere to go, so it is dropped.
 func (n *Node) Poll() {
-	for n.pending == nil {
+	for {
 		var m *Message
 		if len(n.queued) > 0 {
 			m = n.queued[0]
@@ -288,8 +288,8 @@ func (n *Node) Poll() {
 			continue
 		}
 		if m.Type == MsgApp {
-			n.pending = m // Keep it for the next Recv, so order is preserved.
-			return
+			log.Printf("%s: Poll dropping %v: nodes that call Poll must not receive app messages", n.id, m)
+			continue
 		}
 		n.handleControl(m)
 	}
@@ -327,11 +327,6 @@ func (n *Node) next() *Message {
 	if len(n.queued) > 0 {
 		m := n.queued[0]
 		n.queued = n.queued[1:]
-		return m
-	}
-	if n.pending != nil {
-		m := n.pending
-		n.pending = nil
 		return m
 	}
 	return <-n.inbox

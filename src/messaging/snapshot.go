@@ -90,10 +90,8 @@ func (n *Node) rollback(m *Message) {
 	n.recvSeq = copyMap(rec.Received)
 	n.restoreSent(rec.Sent)
 
-	// 3. Forget work from before the rollback: a snapshot in progress,
-	// and an app message that Poll had set aside.
+	// 3. Forget a snapshot in progress from before the rollback.
 	n.snap = nil
-	n.pending = nil
 
 	// 4. Enter the new epoch. From now on accept drops anything older.
 	n.SetEpoch(m.Epoch)
