@@ -17,7 +17,7 @@ func (a *counterApp) GetState() []byte {
 func (a *counterApp) RestoreState(b []byte) { a.count = binary.BigEndian.Uint64(b) }
 
 // TestSnapshotConsistentCut: A keeps sending messages to B and C. After taking one snapshot,
-// check that each channel's channel state matches the formula from lecture (S1).
+// check that each channel's channel state is exactly the messages in flight.
 func TestSnapshotConsistentCut(t *testing.T) {
 	dir := t.TempDir()
 	addrs := map[NodeID]string{
@@ -60,7 +60,7 @@ func TestSnapshotConsistentCut(t *testing.T) {
 	stop := make(chan struct{})
 	defer close(stop)
 
-	// A: keeps sending to B and C, and like S, calls Poll once after each round of sends.
+	// A: keeps sending to B and C, and calls Poll once after each round of sends.
 	go func() {
 		for {
 			select {
@@ -74,7 +74,7 @@ func TestSnapshotConsistentCut(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}()
-	// B, C: keep calling Recv and, like L, add 1 to the count for each message received.
+	// B, C: keep calling Recv and add 1 to the count for each message received.
 	for _, id := range []NodeID{"B", "C"} {
 		go func(id NodeID) {
 			for {
@@ -119,7 +119,7 @@ func TestSnapshotConsistentCut(t *testing.T) {
 		recs[id] = r
 	}
 
-	// S1: for each channel p->q, recorded count = (p's sent count at save time) - (q's received count at save time),
+	// For each channel p->q, recorded count = (p's sent count at save time) - (q's received count at save time),
 	// and the recorded sequence numbers are consecutive.
 	for p := range recs {
 		for q := range recs {
@@ -146,9 +146,9 @@ func TestSnapshotConsistentCut(t *testing.T) {
 	}
 }
 
-// TestSendOnlyInitiator: the initiator A never calls Recv, like the pipeline's source S.
+// TestSendOnlyInitiator: the initiator A never calls Recv.
 // It calls Poll between sends, so the snapshot still completes while A keeps sending,
-// and channel A->B passes the S1 check.
+// and channel A->B is consistent.
 func TestSendOnlyInitiator(t *testing.T) {
 	dir := t.TempDir()
 	addrs := map[NodeID]string{
@@ -304,7 +304,7 @@ func TestMarkerSnapshotID(t *testing.T) {
 	}
 }
 
-// TestRollback: L rolls back to snapshot 1 (spec S4). It must restore its state and counts,
+// TestRollback: L rolls back to snapshot 1. It must restore its state and counts,
 // enter epoch 1, replay F2->L's recorded message before anything else, then release held
 // messages of epoch 1, drop older ones, and keep newer ones held.
 func TestRollback(t *testing.T) {

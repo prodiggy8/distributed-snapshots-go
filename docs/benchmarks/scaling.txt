@@ -1,0 +1,31 @@
+goos: darwin
+goarch: arm64
+pkg: p3/messaging
+cpu: Apple M4
+BenchmarkSnapshotLatency/nodes=2-10         	      20	  15029692 ns/op	     15019 us/snapshot
+BenchmarkSnapshotLatency/nodes=2-10         	      20	  16100267 ns/op	     16086 us/snapshot
+BenchmarkSnapshotLatency/nodes=2-10         	      20	  15893948 ns/op	     15883 us/snapshot
+BenchmarkSnapshotLatency/nodes=2-10         	      20	  15307602 ns/op	     15295 us/snapshot
+BenchmarkSnapshotLatency/nodes=2-10         	      20	  15549969 ns/op	     15538 us/snapshot
+BenchmarkSnapshotLatency/nodes=4-10         	      20	  19455902 ns/op	     19436 us/snapshot
+BenchmarkSnapshotLatency/nodes=4-10         	      20	  18791173 ns/op	     18764 us/snapshot
+BenchmarkSnapshotLatency/nodes=4-10         	      20	  17834783 ns/op	     17807 us/snapshot
+BenchmarkSnapshotLatency/nodes=4-10         	      20	  18722840 ns/op	     18705 us/snapshot
+BenchmarkSnapshotLatency/nodes=4-10         	      20	  16607860 ns/op	     16586 us/snapshot
+BenchmarkSnapshotLatency/nodes=8-10         	      20	  41909433 ns/op	     41862 us/snapshot
+BenchmarkSnapshotLatency/nodes=8-10         	      20	  38325302 ns/op	     38245 us/snapshot
+BenchmarkSnapshotLatency/nodes=8-10         	      20	  41437356 ns/op	     41404 us/snapshot
+BenchmarkSnapshotLatency/nodes=8-10         	      20	  40087944 ns/op	     40024 us/snapshot
+BenchmarkSnapshotLatency/nodes=8-10         	      20	  39070490 ns/op	     38984 us/snapshot
+BenchmarkSnapshotLatency/nodes=16-10        	      20	  78131748 ns/op	     77938 us/snapshot
+BenchmarkSnapshotLatency/nodes=16-10        	      20	  76580325 ns/op	     76306 us/snapshot
+BenchmarkSnapshotLatency/nodes=16-10        	      20	  80705560 ns/op	     80476 us/snapshot
+BenchmarkSnapshotLatency/nodes=16-10        	      20	  77794027 ns/op	     77545 us/snapshot
+BenchmarkSnapshotLatency/nodes=16-10        	      20	  77509460 ns/op	     77309 us/snapshot
+BenchmarkSnapshotLatency/nodes=32-10        	      20	 155943821 ns/op	    154977 us/snapshot
+BenchmarkSnapshotLatency/nodes=32-10        	      20	 152400379 ns/op	    151486 us/snapshot
+BenchmarkSnapshotLatency/nodes=32-10        	      20	 162596792 ns/op	    161620 us/snapshot
+BenchmarkSnapshotLatency/nodes=32-10        	      20	 152215654 ns/op	    151486 us/snapshot
+BenchmarkSnapshotLatency/nodes=32-10        	      20	 160025298 ns/op	    159014 us/snapshot
+PASS
+ok  	p3/messaging	33.629s

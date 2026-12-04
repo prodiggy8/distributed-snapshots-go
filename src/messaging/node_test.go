@@ -13,8 +13,7 @@ func TestInOrderDelivery(t *testing.T) {
 		"B": "localhost:19002",
 	}
 
-	// A and B must start at the same time: if started one after the other,
-	// A would retry connecting to B for 10 seconds and then fail.
+	// Start both nodes at the same time.
 	bReady := make(chan *Node)
 	go func() {
 		b, err := NewNode("B", addrs["B"], addrs, nil, Config{})
@@ -118,7 +117,7 @@ func TestReconnectAfterPeerRestart(t *testing.T) {
 }
 
 // TestEpochFilter: a node in epoch 1 drops epoch-0 messages, holds epoch-2 ones,
-// and delivers epoch-1 ones (spec S3).
+// and delivers epoch-1 ones.
 func TestEpochFilter(t *testing.T) {
 	n := &Node{id: "L", epoch: 1, inbox: make(chan *Message, 10), recvSeq: make(map[NodeID]uint64)}
 	old := &Message{Type: MsgApp, From: "F2", Epoch: 0, Payload: []byte("old")}
