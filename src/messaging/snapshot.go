@@ -64,7 +64,7 @@ func (n *Node) handleControl(m *Message) {
 	case MsgRollback:
 		n.rollback(m)
 	default:
-		log.Printf("%s: control message not handled yet: %v", n.id, m)
+		log.Printf("%s: unexpected message: %v", n.id, m)
 	}
 }
 
