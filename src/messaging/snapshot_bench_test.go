@@ -6,12 +6,12 @@ import (
 )
 
 // BenchmarkSnapshotLatency measures the time from the coordinator starting a snapshot until
-// every node has written its part and replied, for clusters of 2, 4 and 8 nodes.
+// every node has written its part and replied, for clusters of 2 to 32 nodes.
 // Every node is connected to every other one, so markers grow with the square of the size.
 func BenchmarkSnapshotLatency(b *testing.B) {
-	for i, size := range []int{2, 4, 8} {
+	for i, size := range []int{2, 4, 8, 16, 32} {
 		b.Run(fmt.Sprintf("nodes=%d", size), func(b *testing.B) {
-			benchSnapshot(b, size, 19700+i*20)
+			benchSnapshot(b, size, 19700+i*40)
 		})
 	}
 }

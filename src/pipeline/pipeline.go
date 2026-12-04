@@ -192,6 +192,10 @@ func (c *checker) Run(node *messaging.Node) error {
 	}
 }
 
+// ProgressEvery is how many transactions the ledger records between two
+// progress lines in its log. the benchmarks compute throughput from them.
+const ProgressEvery = 10000
+
 type LedgerState struct {
 	Balances map[uint32]int64
 	Applied  uint64 // transactions applied to balances
@@ -224,6 +228,9 @@ func (l *ledger) Run(node *messaging.Node) error {
 			return err
 		}
 		l.apply(decodeTxn(b))
+		if n := l.s.Applied + l.s.Flagged; n%ProgressEvery == 0 {
+			log.Printf("recorded %d", n)
+		}
 		if l.s.Applied+l.s.Flagged == l.p.NumTxns {
 			// we're done!
 			l.writeResult()
@@ -235,7 +242,9 @@ func (l *ledger) Run(node *messaging.Node) error {
 // only case we would need 238 is if ledger restarts after done (block because no new txns)
 // but if that happened then the result is already there
 func (l *ledger) RestoreState(b []byte) {
+	before := l.s.Applied + l.s.Flagged
 	l.state.RestoreState(b)
+	log.Printf("restored from %d to %d", before, l.s.Applied+l.s.Flagged)
 	l.writeResult()
 }
 

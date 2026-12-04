@@ -4,8 +4,7 @@ package messaging
 
 import "fmt"
 
-// NodeID is a node's name, e.g. "S", "F1", "F2", "L", "coord".
-// It is a string so logs show "F2->L" directly, matching the naming in the proposal.
+// NodeID is a node's name. It is a string, so logs are easy to read.
 type NodeID string
 
 // MsgType is the kind of a message. A receiver checks it first: MsgApp is
@@ -19,7 +18,7 @@ const (
 	MsgHeartbeat                    // Node -> coordinator: "I am alive".
 	MsgSnapshotStart                // Coordinator -> initiator: start snapshot number SnapshotID.
 	MsgSnapshotDone                 // Node -> coordinator: my part of snapshot SnapshotID is on disk.
-	MsgRollback                     // Coordinator -> node: roll back to snapshot SnapshotID (Sprint 2).
+	MsgRollback                     // Coordinator -> node: go back to snapshot SnapshotID.
 )
 
 // Message is a single message sent between nodes.
@@ -27,15 +26,15 @@ type Message struct {
 	Type MsgType // Kind of message.
 
 	From NodeID // Sender.
-	To   NodeID // Receiver. From and To together identify the channel, e.g. F2->L.
+	To   NodeID // Receiver. From and To together identify the channel.
 
 	// Seq is the index of this application message on its channel, starting at 1.
 	// Only MsgApp carries it. Send fills it in; callers do not.
-	// The S1 check uses it to count how many messages were sent and received.
+	// Tests use it to check that a snapshot neither loses nor repeats a message.
 	Seq uint64
 
-	// Epoch is the current round; it increments on every rollback. Always 0 in Sprint 1.
-	// Send fills it in. It is included now so the format does not change in Sprint 2.
+	// Epoch goes up by one on every rollback, so messages sent before a rollback
+	// can be recognized and dropped. Send fills it in.
 	Epoch uint64
 
 	// SnapshotID is the snapshot number. Used by marker, snapshot start,
@@ -73,12 +72,12 @@ func NewSnapshotStart(from, to NodeID, snapshotID uint64) *Message {
 
 // NewSnapshotDone creates a node's notice that its part of snapshot snapshotID
 // is on disk. The coordinator writes the completion record only after it has
-// received this message from every node (spec S2).
+// received this message from every node.
 func NewSnapshotDone(from, to NodeID, snapshotID uint64) *Message {
 	return &Message{Type: MsgSnapshotDone, From: from, To: to, SnapshotID: snapshotID}
 }
 
-// NewRollback creates a rollback instruction: return to snapshot snapshotID. Used in Sprint 2.
+// NewRollback creates a rollback instruction: go back to snapshot snapshotID.
 func NewRollback(from, to NodeID, snapshotID uint64) *Message {
 	return &Message{Type: MsgRollback, From: from, To: to, SnapshotID: snapshotID}
 }

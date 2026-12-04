@@ -14,14 +14,14 @@ import (
 
 // App is the two functions the application provides to the library; snapshots and rollback use them.
 type App interface {
-	GetState() []byte          // Called when saving state in R1/R2; exports the current state.
-	RestoreState(state []byte) // Called on rollback in Sprint 2; restores the state.
+	GetState() []byte          // Called when a snapshot starts; returns the current state.
+	RestoreState(state []byte) // Called on rollback; replaces the state. nil means the initial state.
 }
 
 // Config holds settings other than addresses.
 type Config struct {
-	CoordID     NodeID // Coordinator's name, e.g. "coord". R5 sends "done" to it; markers exclude it.
-	SnapshotDir string // R5 writes snapshot files to this directory.
+	CoordID     NodeID // Coordinator's name. It gets heartbeats and "snapshot done" messages, but no markers.
+	SnapshotDir string // Snapshot files are written to this directory.
 
 	HeartbeatInterval time.Duration // If set (with CoordID), the node tells the coordinator it is alive this often.
 }
@@ -127,7 +127,7 @@ func dialWithRetry(addr string, timeout time.Duration) (net.Conn, error) {
 	}
 }
 
-// ---------- Receive: steps 4 and 5 ----------
+// ---------- Network side: accept connections and fill the inbox ----------
 
 func (n *Node) listen() error {
 	ln, err := net.Listen("tcp", n.addr)
@@ -187,11 +187,11 @@ func (n *Node) readLoop(conn net.Conn) {
 	}
 }
 
-// ---------- Send: steps 1, 2, 3 ----------
+// ---------- Send ----------
 
 // Send is for the application: it sends one app message. It does not handle control
 // messages, so state is never saved between an app's Recv and the Sends that follow it.
-// A node that only sends (like S) must call Poll between sends.
+// A node that only sends must call Poll between sends.
 // Call Send only from the app goroutine (the same one that calls Recv).
 func (n *Node) Send(to NodeID, payload []byte) error {
 	return n.SendMessage(NewAppMessage(n.id, to, payload))
@@ -251,28 +251,26 @@ func (n *Node) dial(peer NodeID, pc *peerConn) error {
 	return nil
 }
 
-// ---------- Take: step 6 ----------
+// ---------- Receive: take messages from the inbox ----------
 
 // Recv is for the application: it returns the next app message.
 // Control messages (snapshot start, marker) are not shown to the app; they are passed to the snapshot logic here.
 func (n *Node) Recv() (NodeID, []byte, error) {
 	for {
 		m := n.next()
-		if !n.accept(m) { // Drop or hold by epoch (S3).
+		if !n.accept(m) { // Wrong epoch: dropped or held.
 			continue
 		}
 		if m.Type == MsgApp {
 			n.deliver(m)
 			return m.From, m.Payload, nil
 		}
-		n.handleControl(m) // R1/R2/R4, in snapshot.go
+		n.handleControl(m) // In snapshot.go.
 	}
 }
 
 // Poll does not block: it handles control messages that have already arrived and returns.
-// A node that only sends (like S) calls it between sends, where its state is consistent.
-// Since S doesn't receive, Recv would block forever! That's the only reason why this exists.
-// It's a hack.
+// A node that only sends calls it between sends, because Recv would block forever.
 func (n *Node) Poll() {
 	for n.pending == nil {
 		var m *Message
@@ -286,12 +284,10 @@ func (n *Node) Poll() {
 				return // Nothing waiting.
 			}
 		}
-		if !n.accept(m) { // Drop or hold by epoch (S3).
+		if !n.accept(m) { // Wrong epoch: dropped or held.
 			continue
 		}
 		if m.Type == MsgApp {
-			// This should NEVER happen in our demo
-			// Dead code - safe to delete
 			n.pending = m // Keep it for the next Recv, so order is preserved.
 			return
 		}
@@ -306,7 +302,7 @@ func (n *Node) currentEpoch() uint64 {
 	return n.epoch
 }
 
-// accept applies the epoch rule (spec S3) to a message taken from the inbox.
+// accept applies the epoch rule to a message taken from the inbox.
 // It returns false if the message must not be handled now:
 // an older epoch means it was sent before a rollback, so it is dropped;
 // a newer epoch means this node has not rolled back yet, so it is held.
@@ -341,7 +337,7 @@ func (n *Node) next() *Message {
 	return <-n.inbox
 }
 
-// deliver is called when an app message is handed to the app: count it and record it per R3.
+// deliver is called when an app message is handed to the app: count it, and record it if a snapshot needs it.
 func (n *Node) deliver(m *Message) {
 	n.recvSeq[m.From]++
 	n.recordIfNeeded(m)

@@ -12,7 +12,7 @@ import (
 type SnapshotRecord struct {
 	SnapshotID   uint64
 	Node         NodeID
-	Epoch        uint64                // Epoch at save time (always 0 until rollback exists).
+	Epoch        uint64                // Epoch at save time.
 	State        []byte                // Result of GetState at save time.
 	ChannelState map[NodeID][]*Message // Recorded messages for each incoming channel, keyed by sender.
 	Sent         map[NodeID]uint64     // At save time, app messages sent on me -> peer (= last Seq sent).
@@ -40,14 +40,14 @@ func (n *Node) handleControl(m *Message) {
 			log.Printf("%s: restarted, ignoring %v until rolled back", n.id, m)
 			return
 		}
-		var from NodeID // Empty for a start message: R1 records every incoming channel.
+		var from NodeID // Empty for a start message: every incoming channel is recorded.
 		if m.Type == MsgMarker {
 			from = m.From
 		}
 		switch {
 		case n.snap != nil && m.SnapshotID == n.snap.rec.SnapshotID:
 			if m.Type == MsgMarker {
-				n.markerArrived(m.From) // R4
+				n.markerArrived(m.From)
 			}
 		case m.SnapshotID > n.lastSnapID:
 			// A newer snapshot. If an older one is still in progress, the coordinator has
@@ -56,7 +56,7 @@ func (n *Node) handleControl(m *Message) {
 				log.Printf("%s: dropping snapshot %d, snapshot %d started", n.id, n.snap.rec.SnapshotID, m.SnapshotID)
 				n.snap = nil
 			}
-			n.saveAndSendMarkers(m.SnapshotID, from) // R1 or R2
+			n.saveAndSendMarkers(m.SnapshotID, from)
 		default:
 			// An older snapshot that is finished or was dropped: a late or duplicate message.
 			log.Printf("%s: ignoring %v (snapshot %d already handled)", n.id, m, m.SnapshotID)
@@ -69,7 +69,7 @@ func (n *Node) handleControl(m *Message) {
 }
 
 // rollback handles MsgRollback: it puts this node back into snapshot m.SnapshotID
-// and moves it to epoch m.Epoch (specs S3 and S4).
+// and moves it to epoch m.Epoch.
 func (n *Node) rollback(m *Message) {
 	if m.Epoch <= n.currentEpoch() {
 		return // A duplicate or older rollback: already done.
@@ -145,7 +145,9 @@ func (n *Node) restoreSent(sent map[NodeID]uint64) {
 	}
 }
 
-// saveAndSendMarkers is what R1 and R2 have in common.
+// saveAndSendMarkers starts this node's part of a snapshot: save the state, start recording
+// incoming channels, and send a marker to every peer. from is the node whose marker started
+// it: everything sent before that marker has already arrived, so its channel is not recorded.
 func (n *Node) saveAndSendMarkers(id uint64, from NodeID) {
 	n.lastSnapID = id
 	sent, epoch := n.sendState()
@@ -175,21 +177,21 @@ func (n *Node) saveAndSendMarkers(id uint64, from NodeID) {
 		}
 	}
 
-	// This is when app has one peer (who started pipeline)
-	// Otherwise we never end the snapshot
+	// With no other channel to wait for, no marker will arrive to finish the snapshot.
 	if s.waiting == 0 {
 		n.finishSnapshot()
 	}
 }
 
-// recordIfNeeded is R3.
+// recordIfNeeded saves a message that was in flight when the snapshot was taken:
+// it arrived after this node saved its state, but before the sender's marker.
 func (n *Node) recordIfNeeded(m *Message) {
 	if n.snap != nil && n.snap.recording[m.From] {
 		n.snap.rec.ChannelState[m.From] = append(n.snap.rec.ChannelState[m.From], m)
 	}
 }
 
-// markerArrived is R4.
+// markerArrived stops recording the channel from this sender. The last marker finishes the snapshot.
 func (n *Node) markerArrived(from NodeID) {
 	if !n.snap.recording[from] {
 		return
@@ -201,7 +203,7 @@ func (n *Node) markerArrived(from NodeID) {
 	}
 }
 
-// finishSnapshot is R5: write to disk first, then notify the coordinator.
+// finishSnapshot writes to disk first, then notifies the coordinator.
 func (n *Node) finishSnapshot() {
 	rec := n.snap.rec
 	n.snap = nil

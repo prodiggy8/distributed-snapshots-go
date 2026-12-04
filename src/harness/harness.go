@@ -165,8 +165,10 @@ type logLine struct {
 	text string // e.g. "crash F2"
 }
 
-func (c *Cluster) coordLog() []logLine {
-	b, _ := os.ReadFile(c.logPath(pipeline.CoordID))
+func (c *Cluster) coordLog() []logLine { return c.readLog(pipeline.CoordID) }
+
+func (c *Cluster) readLog(id messaging.NodeID) []logLine {
+	b, _ := os.ReadFile(c.logPath(id))
 	var out []logLine
 	for _, line := range strings.Split(string(b), "\n") {
 		if len(line) < 27 {
