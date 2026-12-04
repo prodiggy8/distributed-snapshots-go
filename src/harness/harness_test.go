@@ -1,7 +1,9 @@
 package harness
 
 import (
+	"flag"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -268,6 +270,77 @@ func TestRestartWhileCoordinatorDown(t *testing.T) {
 	c.Run(pipeline.CoordID)
 	c.WaitLog("restart F2", start, 5*time.Second)
 	c.WaitLog("rollback complete", start, 10*time.Second)
+	checkRun(t, c, true)
+}
+
+var (
+	runs = flag.Int("runs", 5, "random runs for TestRandom (100 in the proposal)")
+	seed = flag.Int64("seed", 0, "if set, TestRandom runs only this seed")
+)
+
+// T9: random runs mixing the faults above: kill or pause a node, slow a link,
+// kill the coordinator (sometimes with a node while it is down). each run's
+// faults come from its seed, so a failing run is repeated with -seed
+func TestRandom(t *testing.T) {
+	seeds := []int64{*seed}
+	if *seed == 0 {
+		seeds = nil
+		for s := int64(1); s <= int64(*runs); s++ {
+			seeds = append(seeds, s)
+		}
+	}
+	for _, s := range seeds {
+		t.Run(fmt.Sprintf("seed=%d", s), func(t *testing.T) { randomRun(t, s) })
+	}
+}
+
+func randomRun(t *testing.T, s int64) {
+	r := rand.New(rand.NewPCG(uint64(s), 0))
+	links := []Link{{pipeline.Fraud1, pipeline.Ledger}, {pipeline.Fraud2, pipeline.Ledger}, {pipeline.CoordID, pipeline.Ledger}}
+	delays := map[Link]time.Duration{}
+	for _, l := range links {
+		delays[l] = 0
+	}
+	c := Start(t, config(400000), delays)
+	ms := func(lo, hi int) time.Duration { return time.Duration(lo+r.IntN(hi-lo)) * time.Millisecond }
+	node := func() messaging.NodeID { return pipeline.Nodes[r.IntN(len(pipeline.Nodes))] }
+
+	for i := 0; i < 3; i++ {
+		c.WaitComplete(c.State().LatestComplete+1, 20*time.Second)
+		time.Sleep(ms(0, 300)) // so faults land at different points of the protocol
+		switch r.IntN(4) {
+		case 0:
+			id := node()
+			t.Logf("kill %s", id)
+			c.Kill(id)
+			time.Sleep(ms(0, 600))
+			c.Run(id)
+		case 1:
+			id := node()
+			d := ms(100, 800) // detected only if longer than the heartbeat timeout
+			t.Logf("pause %s for %v", id, d)
+			c.Pause(id)
+			time.Sleep(d)
+			c.Resume(id)
+		case 2:
+			l, d := links[r.IntN(len(links))], ms(100, 1000)
+			t.Logf("delay %s->%s by %v", l.From, l.To, d)
+			c.Delay(l.From, l.To, d)
+			time.Sleep(ms(200, 1000))
+			c.Delay(l.From, l.To, 0)
+		case 3:
+			t.Logf("kill the coordinator")
+			c.Kill(pipeline.CoordID)
+			if r.IntN(2) == 0 {
+				id := node()
+				t.Logf("kill and restart %s while it is down", id)
+				c.Kill(id)
+				c.Run(id)
+			}
+			time.Sleep(ms(0, 600))
+			c.Run(pipeline.CoordID)
+		}
+	}
 	checkRun(t, c, true)
 }
 
