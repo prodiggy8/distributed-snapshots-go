@@ -255,7 +255,7 @@ func (n *Node) dial(peer NodeID, pc *peerConn) error {
 
 // Recv is for the application: it returns the next app message.
 // Control messages (snapshot start, marker) are not shown to the app; they are passed to the snapshot logic here.
-func (n *Node) Recv() (NodeID, []byte, error) {
+func (n *Node) Recv() (NodeID, []byte) {
 	for {
 		m := n.next()
 		if !n.accept(m) { // Wrong epoch: dropped or held.
@@ -263,7 +263,7 @@ func (n *Node) Recv() (NodeID, []byte, error) {
 		}
 		if m.Type == MsgApp {
 			n.deliver(m)
-			return m.From, m.Payload, nil
+			return m.From, m.Payload
 		}
 		n.handleControl(m) // In snapshot.go.
 	}

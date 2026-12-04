@@ -127,7 +127,7 @@ func TestEpochFilter(t *testing.T) {
 	n.inbox <- newer
 	n.inbox <- cur
 
-	_, data, _ := n.Recv()
+	_, data := n.Recv()
 	if string(data) != "cur" {
 		t.Fatalf("Recv returned %q, want \"cur\"", data)
 	}

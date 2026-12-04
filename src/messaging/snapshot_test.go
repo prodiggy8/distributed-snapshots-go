@@ -346,7 +346,7 @@ func TestRollback(t *testing.T) {
 
 	// Order: recorded in-flight T2, then held T7, then the inbox.
 	for _, want := range []string{"T2", "T7", "F1-new"} {
-		_, data, _ := n.Recv()
+		_, data := n.Recv()
 		if string(data) != want {
 			t.Fatalf("Recv returned %q, want %q", data, want)
 		}

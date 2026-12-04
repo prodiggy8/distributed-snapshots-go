@@ -110,8 +110,8 @@ func (a *state[T]) RestoreState(b []byte) {
 
 type App interface {
 	messaging.App
-	// this is the main loop of the app
-	Run(node *messaging.Node) error
+	// this is the main loop of the app; it never returns
+	Run(node *messaging.Node)
 }
 
 // NewApp returns the role for id; the ledger writes its result into dir.
@@ -134,7 +134,7 @@ type source struct {
 
 // next is bumped before Poll, so a snapshot taken there counts the txn as sent.
 // it keeps polling after the last txn, since a rollback can move next back.
-func (s *source) Run(node *messaging.Node) error {
+func (s *source) Run(node *messaging.Node) {
 	for {
 		// Go quirk: state has no name just type, so we call s.s directly
 		// s in this case is uint64
@@ -180,12 +180,9 @@ func (c *checker) check(t Txn) bool {
 }
 
 // recv and forward happen between two Recvs, so a snapshot never splits them.
-func (c *checker) Run(node *messaging.Node) error {
+func (c *checker) Run(node *messaging.Node) {
 	for {
-		_, b, err := node.Recv()
-		if err != nil {
-			return err
-		}
+		_, b := node.Recv()
 		t := decodeTxn(b)
 		t.Flagged = c.check(t)
 		send(node, Ledger, t)
@@ -221,12 +218,9 @@ func (l *ledger) apply(t Txn) {
 	}
 }
 
-func (l *ledger) Run(node *messaging.Node) error {
+func (l *ledger) Run(node *messaging.Node) {
 	for {
-		_, b, err := node.Recv()
-		if err != nil {
-			return err
-		}
+		_, b := node.Recv()
 		l.apply(decodeTxn(b))
 		if n := l.s.Applied + l.s.Flagged; n%ProgressEvery == 0 {
 			log.Printf("recorded %d", n)

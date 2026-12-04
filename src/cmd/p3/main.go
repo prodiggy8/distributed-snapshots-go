@@ -52,5 +52,5 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	log.Fatal(app.Run(node))
+	app.Run(node)
 }
