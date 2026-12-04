@@ -1,6 +1,7 @@
 package messaging
 
 import (
+	"bytes"
 	"encoding/gob"
 	"fmt"
 	"log"
@@ -220,32 +221,41 @@ func snapshotPath(dir string, id uint64, node NodeID) string {
 	return filepath.Join(dir, fmt.Sprintf("snap-%d-%s.gob", id, node))
 }
 
-// writeSnapshot writes to a temp file and then renames it, so a crash mid-write leaves no partial file.
+// writeSnapshot writes rec so a crash leaves either the whole file or none.
 func writeSnapshot(dir string, rec *SnapshotRecord) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	var b bytes.Buffer
+	if err := gob.NewEncoder(&b).Encode(rec); err != nil {
 		return err
 	}
-	path := snapshotPath(dir, rec.SnapshotID, rec.Node)
-	tmp := path + ".tmp"
-	f, err := os.Create(tmp)
+	return WriteFileAtomic(snapshotPath(dir, rec.SnapshotID, rec.Node), b.Bytes())
+}
+
+// WriteFileAtomic writes b to path so that after a crash, even of the machine,
+// the file is either complete or absent: it writes a temp file, syncs it to disk,
+// renames it over path (atomic), then syncs the directory so the rename survives.
+// Snapshots and the coordinator's state both use it.
+func WriteFileAtomic(path string, b []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	f, err := os.Create(path + ".tmp")
 	if err != nil {
 		return err
 	}
-	if err := gob.NewEncoder(f).Encode(rec); err != nil {
-		f.Close()
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(path+".tmp", path)
+	}
+	if err != nil {
 		return err
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	d, err := os.Open(dir) // Sync the directory so the rename itself survives a crash.
+	d, err := os.Open(filepath.Dir(path))
 	if err != nil {
 		return err
 	}

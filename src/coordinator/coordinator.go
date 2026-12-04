@@ -221,7 +221,7 @@ func (c *coord) abandon() {
 
 func (c *coord) save(st State) bool {
 	b, _ := json.Marshal(st)
-	if err := writeAtomic(filepath.Join(c.cfg.Dir, "state.json"), b); err != nil {
+	if err := messaging.WriteFileAtomic(filepath.Join(c.cfg.Dir, "state.json"), b); err != nil {
 		log.Printf("save state: %v", err)
 		return false
 	}
@@ -240,34 +240,4 @@ func LoadState(dir string) (State, error) {
 		return st, err
 	}
 	return st, json.Unmarshal(b, &st)
-}
-
-// write tmp, fsync, rename, fsync dir
-func writeAtomic(path string, b []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	f, err := os.Create(path + ".tmp")
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(b)
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Rename(path+".tmp", path)
-	}
-	if err != nil {
-		return err
-	}
-	d, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
 }
