@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"p3/cluster"
 	"p3/coordinator"
 	"p3/messaging"
 	"p3/pipeline"
@@ -21,7 +22,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	var cfg pipeline.Config
+	var cfg cluster.Config
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		log.Fatal(err)
 	}

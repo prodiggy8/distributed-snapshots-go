@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"p3/cluster"
 	"p3/messaging"
 	"p3/pipeline"
 )
@@ -33,8 +34,8 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-func config(numTxns uint64) pipeline.Config {
-	return pipeline.Config{
+func config(numTxns uint64) cluster.Config {
+	return cluster.Config{
 		Params:            pipeline.Params{Seed: 1, NumTxns: numTxns, Accounts: 40, Window: 20, Threshold: 2},
 		SnapshotInterval:  50 * time.Millisecond,
 		SnapshotTimeout:   2 * time.Second,

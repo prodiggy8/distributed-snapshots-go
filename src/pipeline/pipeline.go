@@ -265,32 +265,3 @@ func Expected(p Params) LedgerState {
 	}
 	return l.s
 }
-
-// Config is the whole cluster's config: one json file read by every process
-// (p3 -id X) and written by the harness.
-type Config struct {
-	Dir   string                      // each process uses Dir/<id>
-	Addrs map[messaging.NodeID]string // listen address of every process
-	// this is a proxy to delay the traffic between two processes, so the harness can simulate network partitions
-	Via    map[messaging.NodeID]map[messaging.NodeID]string // Via[a][b]: address a dials for b (a proxy)
-	Params Params
-
-	SnapshotInterval  time.Duration
-	SnapshotTimeout   time.Duration
-	HeartbeatInterval time.Duration
-	HeartbeatTimeout  time.Duration
-}
-
-// Peers is the address id dials for every other process.
-func (c Config) Peers(id messaging.NodeID) map[messaging.NodeID]string {
-	peers := map[messaging.NodeID]string{}
-	for p, a := range c.Addrs {
-		if p != id {
-			peers[p] = a
-		}
-	}
-	for p, a := range c.Via[id] {
-		peers[p] = a
-	}
-	return peers
-}

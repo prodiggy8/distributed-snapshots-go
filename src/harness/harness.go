@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"p3/cluster"
 	"p3/coordinator"
 	"p3/messaging"
 	"p3/pipeline"
@@ -28,7 +29,7 @@ type Link struct{ From, To messaging.NodeID }
 
 type Cluster struct {
 	t       *testing.T
-	Cfg     pipeline.Config
+	Cfg     cluster.Config
 	procs   map[messaging.NodeID]*proc
 	proxies map[Link]*proxy
 }
@@ -40,7 +41,7 @@ type proc struct {
 
 // Start runs every process. links in delays go through a proxy, starting with
 // that delay; Delay changes it later.
-func Start(t *testing.T, cfg pipeline.Config, delays map[Link]time.Duration) *Cluster {
+func Start(t *testing.T, cfg cluster.Config, delays map[Link]time.Duration) *Cluster {
 	t.Helper()
 	cfg.Dir = t.TempDir()
 	cfg.Addrs = map[messaging.NodeID]string{}
