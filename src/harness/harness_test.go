@@ -275,8 +275,8 @@ func TestRestartWhileCoordinatorDown(t *testing.T) {
 }
 
 var (
-	runs = flag.Int("runs", 5, "random runs for TestRandom (100 in the proposal)")
-	seed = flag.Int64("seed", 0, "if set, TestRandom runs only this seed")
+	random = flag.Int("random", 5, "how many runs TestRandom does")
+	seed   = flag.Int64("seed", 0, "if set, TestRandom runs only this seed")
 )
 
 // T9: random runs mixing the faults above: kill or pause a node, slow a link,
@@ -286,7 +286,7 @@ func TestRandom(t *testing.T) {
 	seeds := []int64{*seed}
 	if *seed == 0 {
 		seeds = nil
-		for s := int64(1); s <= int64(*runs); s++ {
+		for s := int64(1); s <= int64(*random); s++ {
 			seeds = append(seeds, s)
 		}
 	}
