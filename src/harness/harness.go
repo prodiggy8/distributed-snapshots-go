@@ -216,9 +216,9 @@ func (c *Cluster) Snapshot(id uint64) map[messaging.NodeID]*messaging.SnapshotRe
 	return snaps
 }
 
-// CheckS1 checks every channel i->j is consistent: Received_j[i] <= Sent_i[j],
+// CheckConsistent checks every channel i->j is consistent: Received_j[i] <= Sent_i[j],
 // and the channel state is exactly seqs Received_j[i]+1 .. Sent_i[j].
-func CheckS1(snaps map[messaging.NodeID]*messaging.SnapshotRecord) error {
+func CheckConsistent(snaps map[messaging.NodeID]*messaging.SnapshotRecord) error {
 	for i, si := range snaps {
 		for j, sj := range snaps {
 			if i == j {

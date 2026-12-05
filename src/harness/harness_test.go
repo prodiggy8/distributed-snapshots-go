@@ -44,10 +44,8 @@ func config(numTxns uint64) cluster.Config {
 	}
 }
 
-// checkRun waits for the ledger and checks it matches a failure-free run (S4)
-// and every complete snapshot is consistent (S1) with one epoch per snapshot,
-// never going back (S3). without failures, no crash may be reported; with
-// them, every rollback must target a complete snapshot (S2).
+// checkRun checks the ledger matches a failure-free run, complete snapshots are
+// consistent with one epoch each, and rollbacks target complete snapshots.
 func checkRun(t *testing.T, c *Cluster, failures bool) []map[messaging.NodeID]*messaging.SnapshotRecord {
 	t.Helper()
 	got := c.WaitLedger(20 * time.Second)
@@ -64,15 +62,15 @@ func checkRun(t *testing.T, c *Cluster, failures bool) []map[messaging.NodeID]*m
 		}
 		snaps := c.Snapshot(id)
 		if snaps == nil {
-			t.Errorf("snapshot %d is complete but a part is missing (S2)", id)
+			t.Errorf("snapshot %d is complete but a part is missing", id)
 			continue
 		}
-		if err := CheckS1(snaps); err != nil {
+		if err := CheckConsistent(snaps); err != nil {
 			t.Errorf("snapshot %d: %v", id, err)
 		}
 		for n, s := range snaps {
 			if s.Epoch < epoch || s.Epoch != snaps[pipeline.Source].Epoch {
-				t.Errorf("snapshot %d: %s has epoch %d, after epoch %d (S3)", id, n, s.Epoch, epoch)
+				t.Errorf("snapshot %d: %s has epoch %d, after epoch %d", id, n, s.Epoch, epoch)
 			}
 		}
 		epoch = snaps[pipeline.Source].Epoch
@@ -81,7 +79,7 @@ func checkRun(t *testing.T, c *Cluster, failures bool) []map[messaging.NodeID]*m
 	for _, l := range c.coordLog() {
 		var to, e uint64
 		if _, err := fmt.Sscanf(l.text, "rollback to snapshot %d, epoch %d", &to, &e); err == nil && to > 0 && c.Snapshot(to) == nil {
-			t.Errorf("%s: not a complete snapshot (S2)", l.text)
+			t.Errorf("%s: not a complete snapshot", l.text)
 		}
 		if !failures && strings.HasPrefix(l.text, "crash") {
 			t.Errorf("false crash detection: %s", l.text)
@@ -113,7 +111,7 @@ func TestSlowLink(t *testing.T) {
 }
 
 // killed, paused and slow nodes are detected within the timeout plus one
-// interval (S5), and snapshots resume once they are back
+// interval, and snapshots resume once they are back
 func TestCrashDetection(t *testing.T) {
 	c := Start(t, config(1000), map[Link]time.Duration{{pipeline.Ledger, pipeline.CoordID}: 0})
 	c.WaitComplete(1, 5*time.Second)
@@ -141,8 +139,8 @@ func TestCrashDetection(t *testing.T) {
 	c.WaitComplete(c.State().LatestComplete+1, 5*time.Second)
 }
 
-// T3: kill each node right after a snapshot completes; after every rollback the
-// run still ends with the failure-free ledger (S4) and keeps going (S6)
+// kill each node right after a snapshot completes; after every rollback the run
+// keeps going and ends with the failure-free ledger
 func TestKillBetweenSnapshots(t *testing.T) {
 	c := Start(t, config(200000), nil)
 	for _, id := range pipeline.Nodes {
@@ -156,7 +154,7 @@ func TestKillBetweenSnapshots(t *testing.T) {
 	checkRun(t, c, true)
 }
 
-// T7: a paused node is wrongly taken for crashed; the extra rollback is harmless
+// a paused node is wrongly taken for crashed; the extra rollback is harmless
 func TestPausedNode(t *testing.T) {
 	c := Start(t, config(200000), nil)
 	c.WaitComplete(2, 10*time.Second)
@@ -168,8 +166,8 @@ func TestPausedNode(t *testing.T) {
 	checkRun(t, c, true)
 }
 
-// T4: kill a node while a snapshot is being taken. a slow link keeps the
-// snapshot open; it must be abandoned and never used for the rollback (S2)
+// kill a node while a slow link keeps a snapshot open: it must be abandoned and
+// never used for the rollback
 func TestKillDuringSnapshot(t *testing.T) {
 	c := Start(t, config(200000), map[Link]time.Duration{{pipeline.Fraud2, pipeline.Ledger}: 0})
 	c.WaitComplete(2, 10*time.Second)
@@ -188,8 +186,8 @@ func TestKillDuringSnapshot(t *testing.T) {
 	checkRun(t, c, true)
 }
 
-// T5: kill a node during a rollback. a slow link keeps the rollback open; the
-// coordinator must start a newer one once the node is back (S3)
+// kill a node while a slow link keeps a rollback open: the coordinator must
+// start a newer one once the node is back
 func TestKillDuringRollback(t *testing.T) {
 	c := Start(t, config(200000), map[Link]time.Duration{{pipeline.CoordID, pipeline.Ledger}: 0})
 	c.WaitComplete(2, 10*time.Second)
@@ -211,8 +209,8 @@ func TestKillDuringRollback(t *testing.T) {
 	checkRun(t, c, true)
 }
 
-// T6: messages sent before a rollback arrive after it, on a slow link; the
-// ledger must drop them (S3) and still end correct (S4)
+// messages sent before a rollback arrive after it on a slow link: the ledger
+// must drop them and still end correct
 func TestOldMessageAfterRollback(t *testing.T) {
 	c := Start(t, config(200000), map[Link]time.Duration{{pipeline.Fraud1, pipeline.Ledger}: 0})
 	c.WaitComplete(2, 10*time.Second)
@@ -230,9 +228,8 @@ func TestOldMessageAfterRollback(t *testing.T) {
 	checkRun(t, c, true)
 }
 
-// T8: kill the coordinator between snapshots and during a rollback (a slow
-// link keeps L behind); it resumes from disk, finishes the rollback and never
-// reuses a snapshot id
+// kill the coordinator between snapshots and during a rollback: it resumes
+// from disk, finishes the rollback and never reuses a snapshot id
 func TestKillCoordinator(t *testing.T) {
 	c := Start(t, config(200000), map[Link]time.Duration{{pipeline.CoordID, pipeline.Ledger}: 0})
 	c.WaitComplete(2, 10*time.Second)
@@ -279,9 +276,8 @@ var (
 	seed   = flag.Int64("seed", 0, "if set, TestRandom runs only this seed")
 )
 
-// T9: random runs mixing the faults above: kill or pause a node, slow a link,
-// kill the coordinator (sometimes with a node while it is down). each run's
-// faults come from its seed, so a failing run is repeated with -seed
+// TestRandom mixes the faults above at random; a failing run is repeated with
+// its -seed
 func TestRandom(t *testing.T) {
 	seeds := []int64{*seed}
 	if *seed == 0 {
@@ -390,7 +386,7 @@ func TestDemo(t *testing.T) {
 }
 
 // the checker must reject broken snapshots, or the tests above prove nothing
-func TestCheckS1(t *testing.T) {
+func TestCheckConsistent(t *testing.T) {
 	msgs := func(seqs ...uint64) []*messaging.Message {
 		var out []*messaging.Message
 		for _, s := range seqs {
@@ -406,7 +402,7 @@ func TestCheckS1(t *testing.T) {
 				ChannelState: map[messaging.NodeID][]*messaging.Message{"A": inFlight}},
 		}
 	}
-	if err := CheckS1(snap(3, msgs(4, 5))); err != nil {
+	if err := CheckConsistent(snap(3, msgs(4, 5))); err != nil {
 		t.Fatalf("valid snapshot rejected: %v", err)
 	}
 	for name, s := range map[string]map[messaging.NodeID]*messaging.SnapshotRecord{
@@ -415,7 +411,7 @@ func TestCheckS1(t *testing.T) {
 		"received, not sent":  snap(6, nil),
 		"wrong message order": snap(3, msgs(5, 4)),
 	} {
-		if CheckS1(s) == nil {
+		if CheckConsistent(s) == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
