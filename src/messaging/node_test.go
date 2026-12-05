@@ -6,14 +6,14 @@ import (
 	"time"
 )
 
-// TestInOrderDelivery: A sends 1000 messages to B; B must receive them in order with Seq 1 to 1000.
+// TestInOrderDelivery checks B receives A's 1000 messages in order, seq 1 to 1000.
 func TestInOrderDelivery(t *testing.T) {
 	addrs := map[NodeID]string{
 		"A": "localhost:19001",
 		"B": "localhost:19002",
 	}
 
-	// Start both nodes at the same time.
+	// start both nodes at the same time
 	bReady := make(chan *Node)
 	go func() {
 		b, err := NewNode("B", addrs["B"], addrs, nil, Config{})
@@ -34,7 +34,7 @@ func TestInOrderDelivery(t *testing.T) {
 	}
 	defer b.Close()
 
-	// A sends 1000 messages with payloads "0" to "999".
+	// A sends payloads "0" to "999"
 	const n = 1000
 	for i := 0; i < n; i++ {
 		if err := a.Send("B", []byte(strconv.Itoa(i))); err != nil {
@@ -42,9 +42,9 @@ func TestInOrderDelivery(t *testing.T) {
 		}
 	}
 
-	// B checks each one: from A, payloads in order, Seq consecutive starting at 1.
+	// B checks each is from A, in order, with consecutive seqs from 1
 	for i := 0; i < n; i++ {
-		m := b.RecvMessage() // RecvMessage exposes Seq.
+		m := b.RecvMessage() // RecvMessage exposes Seq
 		if m.From != "A" {
 			t.Fatalf("msg %d: from %s, want A", i, m.From)
 		}
@@ -57,11 +57,12 @@ func TestInOrderDelivery(t *testing.T) {
 	}
 }
 
-// TestReconnectAfterPeerRestart: B restarts on the same address; A's sends must reach the new B.
+// TestReconnectAfterPeerRestart checks A's sends reach B after it restarts on
+// the same address.
 func TestReconnectAfterPeerRestart(t *testing.T) {
 	addrs := map[NodeID]string{"A": "localhost:19501", "B": "localhost:19502"}
 
-	// 1. Start A and B at the same time (each dials the other).
+	// start A and B at the same time; each dials the other
 	bCh := make(chan *Node)
 	go func() {
 		b, err := NewNode("B", addrs["B"], addrs, nil, Config{})
@@ -80,25 +81,24 @@ func TestReconnectAfterPeerRestart(t *testing.T) {
 		t.Fatal("B failed to start")
 	}
 
-	// Make sure old B has accepted A's connection before it crashes. Otherwise the connection
-	// may still be waiting in old B's listen queue, Close does not close it, and A's writes
-	// never fail, so A never redials.
+	// old B must accept A's connection before it crashes: one left in its listen
+	// queue isn't closed by Close, so A's writes never fail and A never redials
 	if err := a.Send("B", []byte("hello")); err != nil {
 		t.Fatal(err)
 	}
 	oldB.RecvMessage()
 
-	// 2. B "crashes".
+	// B crashes
 	oldB.Close()
 
-	// 3. A new B starts on the same address.
+	// a new B starts on the same address
 	newB, err := NewNode("B", addrs["B"], addrs, nil, Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer newB.Close()
 
-	// 4. A keeps sending until the new B receives one.
+	// A keeps sending until the new B receives one
 	got := make(chan *Message, 1)
 	go func() { got <- newB.RecvMessage() }()
 
@@ -116,8 +116,8 @@ func TestReconnectAfterPeerRestart(t *testing.T) {
 	}
 }
 
-// TestEpochFilter: a node in epoch 1 drops epoch-0 messages, holds epoch-2 ones,
-// and delivers epoch-1 ones.
+// TestEpochFilter checks a node in epoch 1 drops epoch 0, holds epoch 2 and
+// delivers epoch 1.
 func TestEpochFilter(t *testing.T) {
 	n := &Node{id: "L", epoch: 1, inbox: make(chan *Message, 10), recvSeq: make(map[NodeID]uint64)}
 	old := &Message{Type: MsgApp, From: "F2", Epoch: 0, Payload: []byte("old")}
@@ -127,7 +127,7 @@ func TestEpochFilter(t *testing.T) {
 	n.inbox <- newer
 	n.inbox <- cur
 
-	_, data, _ := n.Recv()
+	_, data := n.Recv()
 	if string(data) != "cur" {
 		t.Fatalf("Recv returned %q, want \"cur\"", data)
 	}

@@ -5,9 +5,8 @@ import (
 	"testing"
 )
 
-// BenchmarkSnapshotLatency measures the time from the coordinator starting a snapshot until
-// every node has written its part and replied, for clusters of 2 to 32 nodes.
-// Every node is connected to every other one, so markers grow with the square of the size.
+// BenchmarkSnapshotLatency times a snapshot from start to every node's done, for
+// 2 to 32 fully connected nodes.
 func BenchmarkSnapshotLatency(b *testing.B) {
 	for i, size := range []int{2, 4, 8, 16, 32} {
 		b.Run(fmt.Sprintf("nodes=%d", size), func(b *testing.B) {
@@ -40,7 +39,7 @@ func benchSnapshot(b *testing.B, size, basePort int) {
 		defer n.Close()
 		nodes[id] = n
 	}
-	// Each node handles control messages only inside Recv.
+	// each node handles control messages only inside Recv
 	for _, id := range ids {
 		go func(n *Node) {
 			for {
@@ -53,7 +52,7 @@ func benchSnapshot(b *testing.B, size, basePort int) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		coord.SendMessage(NewSnapshotStart("coord", ids[0], uint64(i+1)))
-		for done := 0; done < size; { // Wait for every node's SnapshotDone.
+		for done := 0; done < size; { // wait for every node's SnapshotDone
 			if m := coord.RecvMessage(); m.Type == MsgSnapshotDone && m.SnapshotID == uint64(i+1) {
 				done++
 			}

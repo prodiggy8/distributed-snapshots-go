@@ -1,6 +1,7 @@
 package messaging
 
 import (
+	"bytes"
 	"encoding/gob"
 	"fmt"
 	"log"
@@ -12,21 +13,21 @@ import (
 type SnapshotRecord struct {
 	SnapshotID   uint64
 	Node         NodeID
-	Epoch        uint64                // Epoch at save time.
-	State        []byte                // Result of GetState at save time.
-	ChannelState map[NodeID][]*Message // Recorded messages for each incoming channel, keyed by sender.
-	Sent         map[NodeID]uint64     // At save time, app messages sent on me -> peer (= last Seq sent).
-	Received     map[NodeID]uint64     // At save time, app messages received on peer -> me (= last Seq received).
+	Epoch        uint64
+	State        []byte                // from GetState
+	ChannelState map[NodeID][]*Message // recorded in-flight messages, by sender
+	Sent         map[NodeID]uint64     // last seq sent per channel
+	Received     map[NodeID]uint64     // last seq received per channel
 }
 
-// snapshotState is a snapshot in progress; it lives only in memory.
+// snapshotState is a snapshot in progress, in memory only.
 type snapshotState struct {
 	rec       *SnapshotRecord
 	recording map[NodeID]bool
 	waiting   int
 }
 
-// handleControl handles control messages; called by Recv and Poll.
+// handleControl handles a control message for Recv and Poll.
 func (n *Node) handleControl(m *Message) {
 	if n.app == nil {
 		log.Printf("%s: ignoring %v (no app)", n.id, m)
@@ -35,12 +36,11 @@ func (n *Node) handleControl(m *Message) {
 	switch m.Type {
 	case MsgSnapshotStart, MsgMarker:
 		if n.restarted {
-			// Joining a snapshot started before the crash would mix this fresh
-			// state into it. The rollback that follows a restart clears this.
+			// joining a snapshot started before the crash would mix fresh state into it
 			log.Printf("%s: restarted, ignoring %v until rolled back", n.id, m)
 			return
 		}
-		var from NodeID // Empty for a start message: every incoming channel is recorded.
+		var from NodeID // empty for a start: every incoming channel is recorded
 		if m.Type == MsgMarker {
 			from = m.From
 		}
@@ -50,31 +50,29 @@ func (n *Node) handleControl(m *Message) {
 				n.markerArrived(m.From)
 			}
 		case m.SnapshotID > n.lastSnapID:
-			// A newer snapshot. If an older one is still in progress, the coordinator has
-			// given up on it (timeout), so drop it without writing it to disk.
+			// the coordinator gave up on any older one still in progress
 			if n.snap != nil {
 				log.Printf("%s: dropping snapshot %d, snapshot %d started", n.id, n.snap.rec.SnapshotID, m.SnapshotID)
 				n.snap = nil
 			}
 			n.saveAndSendMarkers(m.SnapshotID, from)
 		default:
-			// An older snapshot that is finished or was dropped: a late or duplicate message.
 			log.Printf("%s: ignoring %v (snapshot %d already handled)", n.id, m, m.SnapshotID)
 		}
 	case MsgRollback:
 		n.rollback(m)
 	default:
-		log.Printf("%s: control message not handled yet: %v", n.id, m)
+		log.Printf("%s: unexpected message: %v", n.id, m)
 	}
 }
 
-// rollback handles MsgRollback: it puts this node back into snapshot m.SnapshotID
-// and moves it to epoch m.Epoch.
+// rollback restores snapshot m.SnapshotID, moves to epoch m.Epoch and queues
+// the messages to replay.
 func (n *Node) rollback(m *Message) {
 	if m.Epoch <= n.currentEpoch() {
-		return // A duplicate or older rollback: already done.
+		return // already done
 	}
-	rec := &SnapshotRecord{} // Snapshot 0 means the initial state: no counts, RestoreState(nil).
+	rec := &SnapshotRecord{} // snapshot 0 is the initial state
 	if m.SnapshotID != 0 {
 		var err error
 		if rec, err = LoadSnapshot(n.cfg.SnapshotDir, m.SnapshotID, n.id); err != nil {
@@ -83,25 +81,15 @@ func (n *Node) rollback(m *Message) {
 		}
 	}
 
-	// 1. Application state, as it was when the snapshot was taken.
 	n.app.RestoreState(rec.State)
-
-	// 2. Send and receive counts, so sequence numbers line up again on every channel.
-	n.recvSeq = copyMap(rec.Received)
+	n.recvSeq = copyMap(rec.Received) // copyMap, not maps.Clone: nil would panic
 	n.restoreSent(rec.Sent)
-
-	// 3. Forget work from before the rollback: a snapshot in progress,
-	// and an app message that Poll had set aside.
 	n.snap = nil
-	n.pending = nil
-
-	// 4. Enter the new epoch. From now on accept drops anything older.
 	n.SetEpoch(m.Epoch)
 	n.restarted = false
 
-	// 5. Queue the recorded in-flight messages first: they were sent before the snapshot,
-	// so they come before anything a peer sends after its own rollback. They count as
-	// the new epoch, otherwise accept would drop them.
+	// in-flight messages first: they were sent before anything a peer sends after
+	// its own rollback. they count as the new epoch, or accept would drop them
 	n.queued = nil
 	for _, msgs := range rec.ChannelState {
 		for _, im := range msgs {
@@ -109,7 +97,7 @@ func (n *Node) rollback(m *Message) {
 			n.queued = append(n.queued, im)
 		}
 	}
-	// Then held messages of this epoch. Older ones are dropped; newer ones stay held.
+	// then held messages of this epoch; older are dropped, newer stay held
 	var still []*Message
 	for _, hm := range n.held {
 		switch {
@@ -125,16 +113,14 @@ func (n *Node) rollback(m *Message) {
 		n.id, m.SnapshotID, m.Epoch, len(n.queued))
 }
 
-// SetEpoch changes the epoch under the lock, because SendMessage reads it.
-// The coordinator calls it so its rollback messages carry the new epoch.
+// SetEpoch sets the epoch stamped on sent messages; the coordinator uses it too.
 func (n *Node) SetEpoch(e uint64) {
 	n.mu.Lock()
 	n.epoch = e
 	n.mu.Unlock()
 }
 
-// restoreSent sets each channel's send count back to the snapshot's value.
-// Locks n.mu, then each pc.mu, in the same order as sendState.
+// restoreSent sets the send counts back, locking in the same order as sendState.
 func (n *Node) restoreSent(sent map[NodeID]uint64) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -145,9 +131,8 @@ func (n *Node) restoreSent(sent map[NodeID]uint64) {
 	}
 }
 
-// saveAndSendMarkers starts this node's part of a snapshot: save the state, start recording
-// incoming channels, and send a marker to every peer. from is the node whose marker started
-// it: everything sent before that marker has already arrived, so its channel is not recorded.
+// saveAndSendMarkers saves state, records every incoming channel but from's,
+// whose marker started it, and sends markers.
 func (n *Node) saveAndSendMarkers(id uint64, from NodeID) {
 	n.lastSnapID = id
 	sent, epoch := n.sendState()
@@ -177,21 +162,21 @@ func (n *Node) saveAndSendMarkers(id uint64, from NodeID) {
 		}
 	}
 
-	// With no other channel to wait for, no marker will arrive to finish the snapshot.
+	// no marker will come to finish it
 	if s.waiting == 0 {
 		n.finishSnapshot()
 	}
 }
 
-// recordIfNeeded saves a message that was in flight when the snapshot was taken:
-// it arrived after this node saved its state, but before the sender's marker.
+// recordIfNeeded records a message that arrived after we saved our state but
+// before the sender's marker.
 func (n *Node) recordIfNeeded(m *Message) {
 	if n.snap != nil && n.snap.recording[m.From] {
 		n.snap.rec.ChannelState[m.From] = append(n.snap.rec.ChannelState[m.From], m)
 	}
 }
 
-// markerArrived stops recording the channel from this sender. The last marker finishes the snapshot.
+// markerArrived stops recording from's channel; the last marker finishes.
 func (n *Node) markerArrived(from NodeID) {
 	if !n.snap.recording[from] {
 		return
@@ -222,32 +207,39 @@ func snapshotPath(dir string, id uint64, node NodeID) string {
 	return filepath.Join(dir, fmt.Sprintf("snap-%d-%s.gob", id, node))
 }
 
-// writeSnapshot writes to a temp file and then renames it, so a crash mid-write leaves no partial file.
+// writeSnapshot writes rec so a crash leaves the whole file or none.
 func writeSnapshot(dir string, rec *SnapshotRecord) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	var b bytes.Buffer
+	if err := gob.NewEncoder(&b).Encode(rec); err != nil {
 		return err
 	}
-	path := snapshotPath(dir, rec.SnapshotID, rec.Node)
-	tmp := path + ".tmp"
-	f, err := os.Create(tmp)
+	return WriteFileAtomic(snapshotPath(dir, rec.SnapshotID, rec.Node), b.Bytes())
+}
+
+// WriteFileAtomic writes a synced temp file, renames it over path and syncs
+// the directory, so a crash leaves the file complete or absent.
+func WriteFileAtomic(path string, b []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	f, err := os.Create(path + ".tmp")
 	if err != nil {
 		return err
 	}
-	if err := gob.NewEncoder(f).Encode(rec); err != nil {
-		f.Close()
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(path+".tmp", path)
+	}
+	if err != nil {
 		return err
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	d, err := os.Open(dir) // Sync the directory so the rename itself survives a crash.
+	d, err := os.Open(filepath.Dir(path))
 	if err != nil {
 		return err
 	}
@@ -269,7 +261,7 @@ func LoadSnapshot(dir string, id uint64, node NodeID) (*SnapshotRecord, error) {
 	return rec, nil
 }
 
-// sendState returns a copy of the send counts and the current epoch.
+// sendState returns a copy of the send counts and the epoch.
 func (n *Node) sendState() (map[NodeID]uint64, uint64) {
 	n.mu.Lock()
 	defer n.mu.Unlock()

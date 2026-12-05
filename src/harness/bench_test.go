@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"p3/cluster"
 	"p3/pipeline"
 )
 
@@ -96,7 +97,7 @@ func TestPipelineBenchmarks(t *testing.T) {
 	}
 }
 
-func benchConfig(txns uint64, interval time.Duration) pipeline.Config {
+func benchConfig(txns uint64, interval time.Duration) cluster.Config {
 	cfg := config(txns)
 	cfg.SnapshotInterval = interval
 	return cfg

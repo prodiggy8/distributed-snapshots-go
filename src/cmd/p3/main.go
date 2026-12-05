@@ -1,5 +1,4 @@
-// p3 -id <S|F1|F2|L|coord> -config cluster.json runs one process of the cluster;
-// p3 -expected -config cluster.json prints the failure-free ledger.
+// p3 -id <S|F1|F2|L|coord> -config cluster.json runs one process of the cluster.
 package main
 
 import (
@@ -9,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"p3/cluster"
 	"p3/coordinator"
 	"p3/messaging"
 	"p3/pipeline"
@@ -17,19 +17,14 @@ import (
 func main() {
 	idFlag := flag.String("id", "", "process to run: S, F1, F2, L or coord")
 	path := flag.String("config", "", "cluster config (json)")
-	expected := flag.Bool("expected", false, "print the ledger of a failure-free run and exit")
 	flag.Parse()
 	b, err := os.ReadFile(*path)
 	if err != nil {
 		log.Fatal(err)
 	}
-	var cfg pipeline.Config
+	var cfg cluster.Config
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		log.Fatal(err)
-	}
-	if *expected {
-		json.NewEncoder(os.Stdout).Encode(pipeline.Expected(cfg.Params))
-		return
 	}
 	id := messaging.NodeID(*idFlag)
 	dir := filepath.Join(cfg.Dir, *idFlag)
@@ -58,5 +53,5 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	log.Fatal(app.Run(node))
+	app.Run(node)
 }

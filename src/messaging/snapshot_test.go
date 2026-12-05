@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// counterApp is the simplest application: its state is "how many messages have been received".
+// counterApp's state is how many messages it received.
 type counterApp struct{ count uint64 }
 
 func (a *counterApp) GetState() []byte {
@@ -16,8 +16,8 @@ func (a *counterApp) GetState() []byte {
 }
 func (a *counterApp) RestoreState(b []byte) { a.count = binary.BigEndian.Uint64(b) }
 
-// TestSnapshotConsistentCut: A keeps sending messages to B and C. After taking one snapshot,
-// check that each channel's channel state is exactly the messages in flight.
+// TestSnapshotConsistentCut checks each channel state is exactly the messages in
+// flight while A keeps sending to B and C.
 func TestSnapshotConsistentCut(t *testing.T) {
 	dir := t.TempDir()
 	addrs := map[NodeID]string{
@@ -60,7 +60,7 @@ func TestSnapshotConsistentCut(t *testing.T) {
 	stop := make(chan struct{})
 	defer close(stop)
 
-	// A: keeps sending to B and C, and calls Poll once after each round of sends.
+	// A sends to B and C, polling after each round
 	go func() {
 		for {
 			select {
@@ -74,7 +74,7 @@ func TestSnapshotConsistentCut(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}()
-	// B, C: keep calling Recv and add 1 to the count for each message received.
+	// B and C count what they receive
 	for _, id := range []NodeID{"B", "C"} {
 		go func(id NodeID) {
 			for {
@@ -89,14 +89,14 @@ func TestSnapshotConsistentCut(t *testing.T) {
 		}(id)
 	}
 
-	time.Sleep(50 * time.Millisecond) // Let messages flow for a while first.
+	time.Sleep(50 * time.Millisecond) // let messages flow first
 
 	coord := nodes["coord"]
 	if err := coord.SendMessage(NewSnapshotStart("coord", "A", 1)); err != nil {
 		t.Fatal(err)
 	}
 
-	// Wait for A, B, and C to all send back "done".
+	// wait for done from A, B and C
 	done := map[NodeID]bool{}
 	timeout := time.After(5 * time.Second)
 	for len(done) < 3 {
@@ -119,8 +119,7 @@ func TestSnapshotConsistentCut(t *testing.T) {
 		recs[id] = r
 	}
 
-	// For each channel p->q, recorded count = (p's sent count at save time) - (q's received count at save time),
-	// and the recorded sequence numbers are consecutive.
+	// for each channel p->q, recorded = p's sent - q's received, with consecutive seqs
 	for p := range recs {
 		for q := range recs {
 			if p == q {
@@ -146,9 +145,8 @@ func TestSnapshotConsistentCut(t *testing.T) {
 	}
 }
 
-// TestSendOnlyInitiator: the initiator A never calls Recv.
-// It calls Poll between sends, so the snapshot still completes while A keeps sending,
-// and channel A->B is consistent.
+// TestSendOnlyInitiator checks a snapshot completes, consistent, when the
+// initiator only sends and polls.
 func TestSendOnlyInitiator(t *testing.T) {
 	dir := t.TempDir()
 	addrs := map[NodeID]string{
@@ -190,7 +188,7 @@ func TestSendOnlyInitiator(t *testing.T) {
 	stop := make(chan struct{})
 	defer close(stop)
 
-	// A: Send, then Poll between sends.
+	// A polls between sends
 	go func() {
 		for {
 			select {
@@ -203,7 +201,7 @@ func TestSendOnlyInitiator(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}()
-	// B: keeps calling Recv.
+	// B keeps calling Recv
 	go func() {
 		for {
 			nodes["B"].Recv()
@@ -245,8 +243,8 @@ func TestSendOnlyInitiator(t *testing.T) {
 	t.Logf("A->B: sent=%d recv=%d recorded=%d", sent, recv, len(got))
 }
 
-// TestMarkerSnapshotID: markers are matched to snapshots by SnapshotID.
-// No network: the node has no connections, so its marker sends just fail and are logged.
+// TestMarkerSnapshotID checks markers match snapshots by id. There's no network,
+// so marker sends just fail.
 func TestMarkerSnapshotID(t *testing.T) {
 	dir := t.TempDir()
 	n := &Node{
@@ -267,15 +265,15 @@ func TestMarkerSnapshotID(t *testing.T) {
 		}
 	}
 
-	// First marker of snapshot 2 (from A): start it, wait for C's marker.
+	// A's marker starts snapshot 2, which waits for C's
 	n.handleControl(NewMarker("A", "B", 2))
 	inProgress(2)
 
-	// A marker of older snapshot 1 from C must not count toward snapshot 2.
+	// C's marker of older snapshot 1 must not count toward 2
 	n.handleControl(NewMarker("C", "B", 1))
 	inProgress(2)
 
-	// C's marker of snapshot 2 finishes it.
+	// C's marker of snapshot 2 finishes it
 	n.handleControl(NewMarker("C", "B", 2))
 	if n.snap != nil {
 		t.Fatal("snapshot 2 should be finished")
@@ -284,14 +282,13 @@ func TestMarkerSnapshotID(t *testing.T) {
 		t.Fatalf("snapshot 2 not on disk: %v", err)
 	}
 
-	// A late duplicate marker of snapshot 2 must not start it again.
+	// a late duplicate marker of snapshot 2 must not start it again
 	n.handleControl(NewMarker("A", "B", 2))
 	if n.snap != nil {
 		t.Fatal("duplicate marker started a snapshot")
 	}
 
-	// Snapshot 3 starts, then snapshot 4 arrives before 3 finishes (3 was abandoned):
-	// drop 3 and start 4.
+	// 4 arrives before 3 finishes, so 3 was abandoned: drop it and start 4
 	n.handleControl(NewMarker("A", "B", 3))
 	inProgress(3)
 	n.handleControl(NewMarker("C", "B", 4))
@@ -304,22 +301,21 @@ func TestMarkerSnapshotID(t *testing.T) {
 	}
 }
 
-// TestRollback: L rolls back to snapshot 1. It must restore its state and counts,
-// enter epoch 1, replay F2->L's recorded message before anything else, then release held
-// messages of epoch 1, drop older ones, and keep newer ones held.
+// TestRollback checks L restores snapshot 1, replays recorded then held epoch 1
+// messages, drops older and keeps newer held.
 func TestRollback(t *testing.T) {
 	dir := t.TempDir()
 	app := &counterApp{}
 
-	// Snapshot 1 on disk: L had counted 5 messages, received 1 from F1 and 0 from F2,
-	// sent 3 to X, and T2 (seq 1) was in flight on F2->L.
+	// snapshot 1: count 5, received 1 from F1 and 0 from F2, sent 3 to X, and
+	// one message in flight on F2->L
 	saved := &counterApp{count: 5}
-	t2 := &Message{Type: MsgApp, From: "F2", To: "L", Seq: 1, Epoch: 0, Payload: []byte("T2")}
+	inFlight := &Message{Type: MsgApp, From: "F2", To: "L", Seq: 1, Epoch: 0, Payload: []byte("in-flight")}
 	if err := writeSnapshot(dir, &SnapshotRecord{
 		SnapshotID:   1,
 		Node:         "L",
 		State:        saved.GetState(),
-		ChannelState: map[NodeID][]*Message{"F2": {t2}},
+		ChannelState: map[NodeID][]*Message{"F2": {inFlight}},
 		Sent:         map[NodeID]uint64{"X": 3},
 		Received:     map[NodeID]uint64{"F1": 1, "F2": 0},
 	}); err != nil {
@@ -330,23 +326,22 @@ func TestRollback(t *testing.T) {
 		id:      "L",
 		app:     app,
 		cfg:     Config{SnapshotDir: dir},
-		out:     map[NodeID]*peerConn{"X": {seq: 9}}, // Before rollback L had sent 9 to X.
+		out:     map[NodeID]*peerConn{"X": {seq: 9}}, // 9 sent before the rollback
 		inbox:   make(chan *Message, 10),
 		recvSeq: map[NodeID]uint64{"F1": 7, "F2": 6},
 	}
-	// Held before the rollback: one from the epoch L is rolling back into, one older, one newer.
-	t7 := &Message{Type: MsgApp, From: "F2", To: "L", Seq: 2, Epoch: 1, Payload: []byte("T7")}
+	// held: one of epoch 1, one older, one newer
+	held := &Message{Type: MsgApp, From: "F2", To: "L", Seq: 2, Epoch: 1, Payload: []byte("held")}
 	oldHeld := &Message{Type: MsgApp, From: "F1", To: "L", Epoch: 0, Payload: []byte("old")}
 	newer := &Message{Type: MsgApp, From: "F1", To: "L", Epoch: 2, Payload: []byte("newer")}
-	n.held = []*Message{t7, oldHeld, newer}
+	n.held = []*Message{held, oldHeld, newer}
 
-	// Inbox: the rollback, then a new epoch-1 message from F1.
+	// inbox: the rollback, then a new epoch 1 message from F1
 	n.inbox <- &Message{Type: MsgRollback, From: "coord", To: "L", SnapshotID: 1, Epoch: 1}
 	n.inbox <- &Message{Type: MsgApp, From: "F1", To: "L", Seq: 2, Epoch: 1, Payload: []byte("F1-new")}
 
-	// Order: recorded in-flight T2, then held T7, then the inbox.
-	for _, want := range []string{"T2", "T7", "F1-new"} {
-		_, data, _ := n.Recv()
+	for _, want := range []string{"in-flight", "held", "F1-new"} {
+		_, data := n.Recv()
 		if string(data) != want {
 			t.Fatalf("Recv returned %q, want %q", data, want)
 		}
@@ -361,7 +356,7 @@ func TestRollback(t *testing.T) {
 	if n.out["X"].seq != 3 {
 		t.Errorf("sent to X = %d, want 3 (restored)", n.out["X"].seq)
 	}
-	// Restored to F1:1, F2:0, then T2, T7 (F2) and F1-new (F1) were delivered.
+	// restored to F1:1 F2:0, then two from F2 and one from F1 delivered
 	if n.recvSeq["F1"] != 2 || n.recvSeq["F2"] != 2 {
 		t.Errorf("recvSeq = %v, want F1:2 F2:2", n.recvSeq)
 	}

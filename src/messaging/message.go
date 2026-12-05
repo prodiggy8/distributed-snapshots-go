@@ -1,60 +1,42 @@
-// Package messaging is the message layer: every node, the snapshot module,
-// and the coordinator send and receive messages through it.
+// Package messaging sends messages between nodes over in-order channels and
+// takes Chandy-Lamport snapshots and rollbacks on top of them.
 package messaging
 
 import "fmt"
 
-// NodeID is a node's name. It is a string, so logs are easy to read.
+// NodeID is a node's name, e.g. "F1"; a string so logs are readable.
 type NodeID string
 
-// MsgType is the kind of a message. A receiver checks it first: MsgApp is
-// handed to the application; every other type is handled by the library.
+// MsgType is a message's kind: MsgApp goes to the app, the rest to the library.
 type MsgType int
 
-// iota numbers the constants automatically: MsgApp = 0, MsgMarker = 1, and so on.
 const (
-	MsgApp           MsgType = iota // Application message, e.g. a transaction. Only these count toward Seq.
-	MsgMarker                       // Chandy-Lamport marker, handled by the snapshot module.
-	MsgHeartbeat                    // Node -> coordinator: "I am alive".
-	MsgSnapshotStart                // Coordinator -> initiator: start snapshot number SnapshotID.
-	MsgSnapshotDone                 // Node -> coordinator: my part of snapshot SnapshotID is on disk.
-	MsgRollback                     // Coordinator -> node: go back to snapshot SnapshotID.
+	MsgApp           MsgType = iota // app data, e.g. a transaction; the only type with a seq
+	MsgMarker                       // chandy-lamport marker
+	MsgHeartbeat                    // node -> coordinator: alive
+	MsgSnapshotStart                // coordinator -> initiator: start snapshot SnapshotID
+	MsgSnapshotDone                 // node -> coordinator: my part of SnapshotID is on disk
+	MsgRollback                     // coordinator -> node: go back to snapshot SnapshotID
 )
 
-// Message is a single message sent between nodes.
+// Message is one message; From and To identify its channel.
 type Message struct {
-	Type MsgType // Kind of message.
-
-	From NodeID // Sender.
-	To   NodeID // Receiver. From and To together identify the channel.
-
-	// Seq is the index of this application message on its channel, starting at 1.
-	// Only MsgApp carries it. Send fills it in; callers do not.
-	// Tests use it to check that a snapshot neither loses nor repeats a message.
-	Seq uint64
-
-	// Epoch goes up by one on every rollback, so messages sent before a rollback
-	// can be recognized and dropped. Send fills it in.
-	Epoch uint64
-
-	// SnapshotID is the snapshot number. Used by marker, snapshot start,
-	// snapshot done, and rollback messages.
-	SnapshotID uint64
-
-	// Payload is the application's own data; the library does not inspect it.
-	// The application is responsible for encoding and decoding it.
-	Payload []byte
+	Type       MsgType
+	From       NodeID
+	To         NodeID
+	Seq        uint64 // app messages only: position on its channel, from 1; set by Send
+	Epoch      uint64 // +1 per rollback, so older messages can be dropped; set by Send
+	SnapshotID uint64 // marker, snapshot start/done and rollback only
+	Payload    []byte // app data, opaque to the library
 }
 
-// ---------- Constructors: one per message type ----------
-// Rule: take only the fields the caller actually knows. Send fills in Seq and Epoch.
-
-// NewAppMessage creates an application message, e.g. F2 forwarding a transaction to L.
+// NewAppMessage creates an app message. Constructors take only what the caller
+// knows; Send fills in Seq and Epoch.
 func NewAppMessage(from, to NodeID, payload []byte) *Message {
 	return &Message{Type: MsgApp, From: from, To: to, Payload: payload}
 }
 
-// NewMarker creates a marker for snapshot snapshotID. snapshotID is required.
+// NewMarker creates a marker for snapshot snapshotID.
 func NewMarker(from, to NodeID, snapshotID uint64) *Message {
 	return &Message{Type: MsgMarker, From: from, To: to, SnapshotID: snapshotID}
 }
@@ -64,28 +46,23 @@ func NewHeartbeat(from, to NodeID) *Message {
 	return &Message{Type: MsgHeartbeat, From: from, To: to}
 }
 
-// NewSnapshotStart creates the coordinator's instruction telling the initiator
-// to start snapshot snapshotID.
+// NewSnapshotStart tells the initiator to start snapshot snapshotID.
 func NewSnapshotStart(from, to NodeID, snapshotID uint64) *Message {
 	return &Message{Type: MsgSnapshotStart, From: from, To: to, SnapshotID: snapshotID}
 }
 
-// NewSnapshotDone creates a node's notice that its part of snapshot snapshotID
-// is on disk. The coordinator writes the completion record only after it has
-// received this message from every node.
+// NewSnapshotDone tells the coordinator this node's part of snapshotID is on
+// disk; the snapshot is complete once every node sent one.
 func NewSnapshotDone(from, to NodeID, snapshotID uint64) *Message {
 	return &Message{Type: MsgSnapshotDone, From: from, To: to, SnapshotID: snapshotID}
 }
 
-// NewRollback creates a rollback instruction: go back to snapshot snapshotID.
+// NewRollback tells a node to go back to snapshot snapshotID.
 func NewRollback(from, to NodeID, snapshotID uint64) *Message {
 	return &Message{Type: MsgRollback, From: from, To: to, SnapshotID: snapshotID}
 }
 
-// ---------- Printing ----------
-
-// String makes fmt and log print messages in a readable form (Stringer interface).
-// Usage: log.Printf("recv %v", m)  ->  recv [Marker F2->L snap=1 epoch=0]
+// String prints a message for logs, e.g. [Marker F2->L snap=1 epoch=0].
 func (m *Message) String() string {
 	switch m.Type {
 	case MsgApp:
@@ -103,7 +80,6 @@ func (m *Message) String() string {
 	case MsgRollback:
 		return fmt.Sprintf("[Rollback %s->%s snap=%d]", m.From, m.To, m.SnapshotID)
 	default:
-		// Should not happen normally; if a malformed message arrives, the log shows its type number.
 		return fmt.Sprintf("[Unknown type=%d %s->%s]", m.Type, m.From, m.To)
 	}
 }

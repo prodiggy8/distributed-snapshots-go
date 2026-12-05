@@ -1,4 +1,4 @@
-// package pipeline is the demo payment pipeline.
+// Package pipeline is the demo payment pipeline.
 //
 //	S --(even accounts)--> F1 --\
 //	  \-(odd accounts)---> F2 ---> L
@@ -32,25 +32,24 @@ type Params struct {
 	Seed      int64
 	NumTxns   uint64
 	Accounts  uint32
-	Window    int // how many transations a checker remembers
+	Window    int // how many transactions a checker remembers
 	Threshold int
 }
 
 type Txn struct {
 	ID      uint64
 	Account uint32
-	Amount  int64 // cents, 1..100000
+	Amount  int64 // 1-100000
 	Flagged bool  // set by the checker
 }
 
 // GenTxn depends only on (seed, i), so the source's state is just i.
 func GenTxn(p Params, i uint64) Txn {
 	// pseudo random but deterministic
-	// if using random, we can't "go back" to a previous transaction after rollback
-	// i by golden ration (walk around circle of 2^64) evenly (not only differ in lower bits)
+	// if using random we can't "go back" to a previous transaction after rollback
+	// i by golden ratio (walk around circle of 2^64) evenly (not only differ in lower bits)
 	// splitmix64 stirs bits
 	r := splitmix64(uint64(p.Seed) ^ (i * 0x9E3779B97F4A7C15))
-	// amount needs to be much less
 	return Txn{ID: i, Account: uint32(r % uint64(p.Accounts)), Amount: int64((r>>32)%100000) + 1}
 }
 
@@ -62,7 +61,7 @@ func splitmix64(x uint64) uint64 {
 	return x ^ (x >> 31)
 }
 
-// which checker to send txn?
+// checkerFor splits accounts by parity between the two checkers.
 func checkerFor(t Txn) messaging.NodeID {
 	if t.Account%2 == 0 {
 		return Fraud1
@@ -70,8 +69,8 @@ func checkerFor(t Txn) messaging.NodeID {
 	return Fraud2
 }
 
-// txns use fixed-size binary: gob per message is ~5x slower and backs up the pipeline
-// just write each field in order as bytes
+// encodeTxn writes each field in order as fixed-size binary: gob per message is
+// about 5x slower and backs up the pipeline.
 func encodeTxn(t Txn) []byte {
 	b, _ := binary.Append(nil, binary.BigEndian, t)
 	return b
@@ -84,9 +83,8 @@ func decodeTxn(b []byte) (t Txn) {
 	return t
 }
 
-// all three apps (source, checker, ledger) use it, so it's here instead of each app.
-// all it does is encode/decode the state to/from bytes, so it can be written to disk or sent over the network.
-// the state still depends on the app
+// state is the GetState and RestoreState every app shares: it gob-encodes the
+// app's state s, whatever its type.
 type state[T any] struct{ s T }
 
 func (a *state[T]) GetState() []byte {
@@ -95,7 +93,7 @@ func (a *state[T]) GetState() []byte {
 	return b.Bytes()
 }
 
-// RestoreState(nil) is the initial state (rollback to snapshot 0).
+// RestoreState(nil) restores the initial state, i.e. rollback to snapshot 0.
 func (a *state[T]) RestoreState(b []byte) {
 	var s T
 	if b == nil {
@@ -108,10 +106,10 @@ func (a *state[T]) RestoreState(b []byte) {
 	a.s = s
 }
 
+// App is a pipeline role: its snapshot functions and a main loop.
 type App interface {
 	messaging.App
-	// this is the main loop of the app
-	Run(node *messaging.Node) error
+	Run(node *messaging.Node) // never returns
 }
 
 // NewApp returns the role for id; the ledger writes its result into dir.
@@ -125,19 +123,17 @@ func NewApp(id messaging.NodeID, p Params, dir string) App {
 	return &checker{p: p}
 }
 
-// SOURCE - sends transactions to checker
-
+// source generates the transactions and sends each to its checker.
 type source struct {
 	state[uint64] // next txn to send
 	p             Params
 }
 
-// next is bumped before Poll, so a snapshot taken there counts the txn as sent.
-// it keeps polling after the last txn, since a rollback can move next back.
-func (s *source) Run(node *messaging.Node) error {
+// Run bumps next before Poll, so a snapshot there counts the txn as sent. It
+// keeps polling after the last txn, since a rollback can move next back.
+func (s *source) Run(node *messaging.Node) {
 	for {
-		// Go quirk: state has no name just type, so we call s.s directly
-		// s in this case is uint64
+		// s.s is the embedded state's field: the next txn
 		if s.s < s.p.NumTxns {
 			t := GenTxn(s.p, s.s)
 			send(node, checkerFor(t), t)
@@ -145,13 +141,13 @@ func (s *source) Run(node *messaging.Node) error {
 		} else {
 			time.Sleep(10 * time.Millisecond)
 		}
-		// hack: S doesn't receive, so we need to poll to handle control messages
+		// the source never calls Recv, so it polls for control messages
 		node.Poll()
 	}
 }
 
 // send only logs errors: a send fails when the peer is down, and the rollback
-// that follows its crash or restart discards this work anyway.
+// that follows discards this work anyway.
 func send(node *messaging.Node, to messaging.NodeID, t Txn) {
 	if err := node.Send(to, encodeTxn(t)); err != nil {
 		log.Print(err)
@@ -160,7 +156,6 @@ func send(node *messaging.Node, to messaging.NodeID, t Txn) {
 
 // checker flags an account seen more than Threshold times in its last Window txns.
 type checker struct {
-	// s (generic T) becomes array of int
 	state[[]uint32] // accounts of the last txns, oldest first
 	p               Params
 }
@@ -179,23 +174,21 @@ func (c *checker) check(t Txn) bool {
 	return n > c.p.Threshold
 }
 
-// recv and forward happen between two Recvs, so a snapshot never splits them.
-func (c *checker) Run(node *messaging.Node) error {
+// Run sends each txn before the next Recv, so no snapshot splits the two.
+func (c *checker) Run(node *messaging.Node) {
 	for {
-		_, b, err := node.Recv()
-		if err != nil {
-			return err
-		}
+		_, b := node.Recv()
 		t := decodeTxn(b)
 		t.Flagged = c.check(t)
 		send(node, Ledger, t)
 	}
 }
 
-// ProgressEvery is how many transactions the ledger records between two
-// progress lines in its log. the benchmarks compute throughput from them.
+// ProgressEvery is how many txns the ledger records between two progress log
+// lines, which the benchmarks use for throughput.
 const ProgressEvery = 10000
 
+// LedgerState is the ledger's state and its result file.
 type LedgerState struct {
 	Balances map[uint32]int64
 	Applied  uint64 // transactions applied to balances
@@ -205,7 +198,7 @@ type LedgerState struct {
 type ledger struct {
 	state[LedgerState]
 	p   Params
-	out string // path of ledger's result
+	out string // ledger.json
 }
 
 func (l *ledger) apply(t Txn) {
@@ -221,26 +214,21 @@ func (l *ledger) apply(t Txn) {
 	}
 }
 
-func (l *ledger) Run(node *messaging.Node) error {
+func (l *ledger) Run(node *messaging.Node) {
 	for {
-		_, b, err := node.Recv()
-		if err != nil {
-			return err
-		}
+		_, b := node.Recv()
 		l.apply(decodeTxn(b))
 		if n := l.s.Applied + l.s.Flagged; n%ProgressEvery == 0 {
 			log.Printf("recorded %d", n)
 		}
 		if l.s.Applied+l.s.Flagged == l.p.NumTxns {
-			// we're done!
 			l.writeResult()
 		}
 	}
 }
 
-// dead code ahead
-// only case we would need 238 is if ledger restarts after done (block because no new txns)
-// but if that happened then the result is already there
+// RestoreState also rewrites the result: a rollback to before the end removes
+// it, and one to a snapshot taken after the last txn writes it again.
 func (l *ledger) RestoreState(b []byte) {
 	before := l.s.Applied + l.s.Flagged
 	l.state.RestoreState(b)
@@ -248,19 +236,19 @@ func (l *ledger) RestoreState(b []byte) {
 	l.writeResult()
 }
 
-// the result file exists only while every txn is recorded
+// writeResult keeps ledger.json only while every txn is recorded.
 func (l *ledger) writeResult() {
 	if l.s.Applied+l.s.Flagged != l.p.NumTxns {
 		os.Remove(l.out)
 		return
 	}
 	out, _ := json.Marshal(l.s)
-	if err := os.WriteFile(l.out, out, 0o644); err != nil {
+	if err := messaging.WriteFileAtomic(l.out, out); err != nil {
 		log.Print(err)
 	}
 }
 
-// Run entire pipeline in a loop (no network or anything else)
+// Expected is the failure-free ledger, from running the pipeline in one loop.
 func Expected(p Params) LedgerState {
 	cs := map[messaging.NodeID]*checker{Fraud1: {p: p}, Fraud2: {p: p}}
 	l := &ledger{p: p}
@@ -270,33 +258,4 @@ func Expected(p Params) LedgerState {
 		l.apply(t)
 	}
 	return l.s
-}
-
-// Config is the whole cluster's config: one json file read by every process
-// (p3 -id X) and written by the harness.
-type Config struct {
-	Dir   string                      // each process uses Dir/<id>
-	Addrs map[messaging.NodeID]string // listen address of every process
-	// this is a proxy to delay the traffic between two processes, so the harness can simulate network partitions
-	Via    map[messaging.NodeID]map[messaging.NodeID]string // Via[a][b]: address a dials for b (a proxy)
-	Params Params
-
-	SnapshotInterval  time.Duration
-	SnapshotTimeout   time.Duration
-	HeartbeatInterval time.Duration
-	HeartbeatTimeout  time.Duration
-}
-
-// Peers is the address id dials for every other process.
-func (c Config) Peers(id messaging.NodeID) map[messaging.NodeID]string {
-	peers := map[messaging.NodeID]string{}
-	for p, a := range c.Addrs {
-		if p != id {
-			peers[p] = a
-		}
-	}
-	for p, a := range c.Via[id] {
-		peers[p] = a
-	}
-	return peers
 }
