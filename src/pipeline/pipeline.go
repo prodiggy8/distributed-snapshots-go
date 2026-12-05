@@ -243,7 +243,7 @@ func (l *ledger) writeResult() {
 		return
 	}
 	out, _ := json.Marshal(l.s)
-	if err := os.WriteFile(l.out, out, 0o644); err != nil {
+	if err := messaging.WriteFileAtomic(l.out, out); err != nil {
 		log.Print(err)
 	}
 }
