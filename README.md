@@ -60,7 +60,7 @@ go test ./...
 | `src/cmd/p3` | Binary that runs one node or the coordinator |
 | `src/harness` | End-to-end tests that kill, pause and slow down nodes |
 | `demo` | Web demo |
-| `docs` | Proposal, sprint summaries, benchmark results |
+| `docs` | Benchmark results and plots |
 
 ## Benchmarks
 
